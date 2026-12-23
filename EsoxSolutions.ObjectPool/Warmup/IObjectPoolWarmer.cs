@@ -34,9 +34,19 @@ public interface IObjectPoolWarmer<T> where T : notnull
 public class WarmupStatus
 {
     /// <summary>
-    /// Whether the pool has been warmed up
+    /// Whether the pool has been fully warmed up to its target size
     /// </summary>
     public bool IsWarmedUp { get; set; }
+
+    /// <summary>
+    /// Whether the warm-up operation was cancelled before completion
+    /// </summary>
+    public bool IsCancelled { get; set; }
+
+    /// <summary>
+    /// Whether the warm-up operation created some objects but did not reach its target size
+    /// </summary>
+    public bool IsPartiallyWarmedUp { get; set; }
 
     /// <summary>
     /// Number of objects created during warm-up

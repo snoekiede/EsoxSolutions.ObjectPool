@@ -331,6 +331,102 @@ public class PoolWarmupTests
         Assert.True(testPool.GetWarmupStatus().IsWarmedUp);
         Assert.Equal(10, testPool.GetWarmupStatus().ObjectsCreated);
     }
+
+    [Fact]
+    public async Task WarmUpAsync_CancelledMidBatch_DoesNotLeakCreatedDisposableResources()
+    {
+        var created = new System.Collections.Concurrent.ConcurrentBag<DisposableWarmupResource>();
+        using var cts = new CancellationTokenSource();
+        var count = 0;
+
+        var pool = new DynamicObjectPool<DisposableWarmupResource>(() =>
+        {
+            var current = Interlocked.Increment(ref count);
+            if (current >= 3)
+            {
+                cts.Cancel();
+            }
+
+            var resource = new DisposableWarmupResource();
+            created.Add(resource);
+            return resource;
+        });
+
+        await pool.WarmUpAsync(64, cts.Token);
+
+        var status = pool.GetWarmupStatus();
+        Assert.True(status.IsCancelled);
+        Assert.False(status.IsWarmedUp);
+        Assert.True(status.IsPartiallyWarmedUp);
+        Assert.Equal(created.Count, pool.AvailableObjectCount + created.Count(r => r.IsDisposed));
+
+        // Disposing the pool must dispose every single created resource (zero leaks)
+        await pool.DisposeAsync();
+        Assert.NotEmpty(created);
+        Assert.All(created, r => Assert.True(r.IsDisposed));
+    }
+
+    [Fact]
+    public async Task WarmUpAsync_PreCancelledToken_ReportsCancelledAndNotWarmedUp()
+    {
+        using var pool = new DynamicObjectPool<DisposableWarmupResource>(() => new DisposableWarmupResource());
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+
+        await pool.WarmUpAsync(10, cts.Token);
+
+        var status = pool.GetWarmupStatus();
+        Assert.True(status.IsCancelled);
+        Assert.False(status.IsWarmedUp);
+        Assert.False(status.IsPartiallyWarmedUp);
+        Assert.Equal(0, status.ObjectsCreated);
+        Assert.Equal(0, pool.AvailableObjectCount);
+    }
+
+    [Fact]
+    public async Task WarmUpAsync_PoolDrainsDuringWarmup_StopsAndDisposesAllCreatedResources()
+    {
+        var created = new System.Collections.Concurrent.ConcurrentBag<DisposableWarmupResource>();
+        var firstCreated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+
+        var pool = new DynamicObjectPool<DisposableWarmupResource>(() =>
+        {
+            var current = Interlocked.Increment(ref count);
+            var resource = new DisposableWarmupResource();
+            created.Add(resource);
+            if (current == 1)
+            {
+                firstCreated.TrySetResult();
+            }
+            else
+            {
+                Thread.Sleep(25);
+            }
+            return resource;
+        });
+
+        var warmupTask = pool.WarmUpAsync(64);
+        await firstCreated.Task;
+
+        // Begin draining while warm-up is running
+        var disposeTask = pool.DisposeAsync().AsTask();
+
+        await Task.WhenAll(warmupTask, disposeTask);
+
+        var status = pool.GetWarmupStatus();
+        Assert.False(status.IsWarmedUp);
+        Assert.Equal(0, pool.AvailableObjectCount);
+        Assert.NotEmpty(created);
+        Assert.All(created, r => Assert.True(r.IsDisposed));
+    }
+}
+
+public sealed class DisposableWarmupResource : IDisposable
+{
+    private int _disposed;
+    public bool IsDisposed => Volatile.Read(ref _disposed) == 1;
+    public void Dispose() => Interlocked.Exchange(ref _disposed, 1);
 }
 
 // Helper class for testing

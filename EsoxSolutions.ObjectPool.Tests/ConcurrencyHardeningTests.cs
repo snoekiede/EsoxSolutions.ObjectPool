@@ -592,6 +592,121 @@ public class ConcurrencyHardeningTests
         // pool2's active lease must not have been disturbed
         Assert.Equal(0, pool2.AvailableObjectCount);
         Assert.Equal(1, pool2.Statistics.CurrentActiveObjects);
+
+        // model1 must still be usable and returnable to its owning pool (pool1)
+        Assert.Equal(42, model1.Unwrap());
+        model1.Dispose();
+        Assert.Equal(1, pool1.AvailableObjectCount);
+        Assert.Equal(0, pool1.Statistics.CurrentActiveObjects);
+    }
+
+    [Fact]
+    public async Task PoolModelFromDifferentPool_AsyncReturnRejection_PreservesLeaseForOwningPool()
+    {
+        await using var pool1 = new ObjectPool<int>([42]);
+        await using var pool2 = new ObjectPool<int>([42]);
+
+        var model1 = pool1.GetObject();
+        await using var model2 = pool2.GetObject();
+
+        await Assert.ThrowsAsync<Exceptions.NoObjectsInPoolException>(
+            async () => await pool2.ReturnObjectAsync(model1));
+
+        // pool2's active lease must not have been disturbed
+        Assert.Equal(0, pool2.AvailableObjectCount);
+        Assert.Equal(1, pool2.Statistics.CurrentActiveObjects);
+
+        // model1 must still be usable and returnable to its owning pool (pool1)
+        Assert.Equal(42, model1.Unwrap());
+        await model1.DisposeAsync();
+        Assert.Equal(1, pool1.AvailableObjectCount);
+        Assert.Equal(0, pool1.Statistics.CurrentActiveObjects);
+    }
+
+    [Fact]
+    public async Task ShutdownAsync_WaitsForInFlightAsyncReturnHookAndDisposalToComplete()
+    {
+        var hookEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowHookToComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var config = new PoolConfiguration<TrackingDisposableResource>
+        {
+            TypedLifecycleHooks = new EsoxSolutions.ObjectPool.Lifecycle.LifecycleHooks<TrackingDisposableResource>
+            {
+                OnReturnAsync = async _ =>
+                {
+                    hookEntered.TrySetResult();
+                    await allowHookToComplete.Task;
+                }
+            }
+        };
+
+        var pool = new DynamicObjectPool<TrackingDisposableResource>(() => new TrackingDisposableResource(), config);
+        var model = pool.GetObject();
+        var resource = model.Unwrap();
+
+        // Start async return — lease is removed, then return suspends inside OnReturnAsync
+        var returnTask = model.DisposeAsync().AsTask();
+        await hookEntered.Task;
+
+        // Initiate graceful shutdown while the async return hook is still suspended
+        var shutdownTask = pool.ShutdownAsync(TimeSpan.FromSeconds(5));
+
+        await Task.Delay(30);
+        Assert.False(shutdownTask.IsCompleted);
+        Assert.Equal(PoolLifecycleState.Draining, pool.LifecycleState);
+        Assert.Equal(0, resource.DisposeCount);
+
+        // Allow the return hook to finish; return will then dispose the resource and finalize shutdown
+        allowHookToComplete.TrySetResult();
+
+        await Task.WhenAll(returnTask, shutdownTask);
+
+        Assert.Equal(PoolLifecycleState.Disposed, pool.LifecycleState);
+        Assert.Equal(1, resource.DisposeCount);
+    }
+
+    [Fact]
+    public async Task ShutdownAsync_WaitsForInFlightIdleResourceAsyncDisposalToComplete()
+    {
+        var disposeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowDisposeToComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var idleResource = new BlockingAsyncDisposableResource(disposeEntered, allowDisposeToComplete);
+        var pool = new ObjectPool<BlockingAsyncDisposableResource>([idleResource]);
+
+        // Start DisposeAsync, which dequeues the idle resource and suspends inside its DisposeAsync()
+        var disposeTask = pool.DisposeAsync().AsTask();
+        await disposeEntered.Task;
+
+        // Concurrent ShutdownAsync must not complete while idle resource disposal is still running
+        var shutdownTask = pool.ShutdownAsync(TimeSpan.FromSeconds(5));
+
+        await Task.Delay(30);
+        Assert.False(shutdownTask.IsCompleted);
+        Assert.Equal(PoolLifecycleState.Draining, pool.LifecycleState);
+        Assert.False(idleResource.IsDisposed);
+
+        allowDisposeToComplete.TrySetResult();
+
+        await Task.WhenAll(disposeTask, shutdownTask);
+
+        Assert.True(idleResource.IsDisposed);
+        Assert.Equal(PoolLifecycleState.Disposed, pool.LifecycleState);
+    }
+
+    private sealed class BlockingAsyncDisposableResource(
+        TaskCompletionSource entered,
+        TaskCompletionSource release) : IAsyncDisposable
+    {
+        public bool IsDisposed { get; private set; }
+
+        public async ValueTask DisposeAsync()
+        {
+            entered.TrySetResult();
+            await release.Task;
+            IsDisposed = true;
+        }
     }
 
     private sealed class TrackingDisposableResource : IDisposable, IAsyncDisposable

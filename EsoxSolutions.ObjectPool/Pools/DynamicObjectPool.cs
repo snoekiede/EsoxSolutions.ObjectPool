@@ -534,6 +534,20 @@ namespace EsoxSolutions.ObjectPool.Pools
                 return;
             }
 
+            if (LifecycleState != PoolLifecycleState.Running)
+            {
+                _warmupStatus = new WarmupStatus
+                {
+                    TargetSize = targetSize,
+                    ObjectsCreated = 0,
+                    IsWarmedUp = false,
+                    IsCancelled = cancellationToken.IsCancellationRequested,
+                    IsPartiallyWarmedUp = false,
+                    CompletedAt = DateTime.UtcNow
+                };
+                return;
+            }
+
             var stopwatch = Stopwatch.StartNew();
             var currentSize = PoolingPolicy.Count;
             var objectsToCreate = Math.Min(targetSize - currentSize, Configuration.MaxPoolSize - currentSize);
@@ -542,6 +556,8 @@ namespace EsoxSolutions.ObjectPool.Pools
             {
                 Logger?.LogInformation("Pool already at target size: {CurrentSize}/{TargetSize}", currentSize, targetSize);
                 _warmupStatus.IsWarmedUp = true;
+                _warmupStatus.IsCancelled = false;
+                _warmupStatus.IsPartiallyWarmedUp = false;
                 _warmupStatus.ObjectsCreated = 0;
                 _warmupStatus.TargetSize = targetSize;
                 return;
@@ -556,12 +572,19 @@ namespace EsoxSolutions.ObjectPool.Pools
             Logger?.LogInformation("Starting pool warm-up: creating {Count} objects", objectsToCreate);
 
             var batchSize = Math.Min(Environment.ProcessorCount * 2, objectsToCreate);
-            var tasks = new List<Task<T?>>();
+            var tasks = new List<Task<T?>>(batchSize);
             var errorsLock = new object();
+            var wasCancelled = cancellationToken.IsCancellationRequested;
+            var circuitBreakerOpened = false;
 
             try
             {
-                for (int i = 0; i < objectsToCreate && !cancellationToken.IsCancellationRequested; i++)
+                for (int i = 0;
+                     i < objectsToCreate
+                     && !cancellationToken.IsCancellationRequested
+                     && LifecycleState == PoolLifecycleState.Running
+                     && !circuitBreakerOpened;
+                     i++)
                 {
                     tasks.Add(Task.Run(() =>
                     {
@@ -573,6 +596,10 @@ namespace EsoxSolutions.ObjectPool.Pools
                                 return _circuitBreaker.Execute(() => _factory.Invoke());
                             }
                             return _factory.Invoke();
+                        }
+                        catch (CircuitBreakerOpenException)
+                        {
+                            throw;
                         }
                         catch (Exception ex) when (ex is not OutOfMemoryException)
                         {
@@ -588,69 +615,171 @@ namespace EsoxSolutions.ObjectPool.Pools
                     // Process in batches to avoid overwhelming the system
                     if (tasks.Count >= batchSize || i == objectsToCreate - 1)
                     {
-                        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
-                        
-                        foreach (var newObj in results.Where(o => o != null))
-                        {
-                            if (LifecycleState != PoolLifecycleState.Running)
-                            {
-                                await DisposeObjectAsync(newObj!).ConfigureAwait(false);
-                                continue;
-                            }
-
-                            await OnObjectCreatedAsync(newObj!).ConfigureAwait(false);
-                            if (!PoolingPolicy.TryAdd(newObj!, Configuration.MaxPoolSize))
-                            {
-                                OnObjectDiscarded(newObj!);
-                                if (Configuration.UseAsyncDisposal)
-                                {
-                                    await DisposeObjectAsync(newObj!).ConfigureAwait(false);
-                                }
-                                else
-                                {
-                                    DisposeObject(newObj!);
-                                }
-                                continue;
-                            }
-
-                            if (LifecycleState != PoolLifecycleState.Running)
-                            {
-                                await DrainIdleObjectsAsync().ConfigureAwait(false);
-                                TryFinalizeDrain();
-                                break;
-                            }
-
-                            SignalAvailability();
-                            _warmupStatus.ObjectsCreated++;
-                        }
-
-                        tasks.Clear();
+                        await ProcessWarmupBatchAsync(
+                            tasks,
+                            errorsLock,
+                            () => wasCancelled = true,
+                            () => circuitBreakerOpened = true).ConfigureAwait(false);
                     }
                 }
             }
+            finally
+            {
+                // Always observe and process any partially populated batch so no created resources leak.
+                if (tasks.Count > 0)
+                {
+                    await ProcessWarmupBatchAsync(
+                        tasks,
+                        errorsLock,
+                        () => wasCancelled = true,
+                        () => circuitBreakerOpened = true).ConfigureAwait(false);
+                }
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                wasCancelled = true;
+            }
+
+            stopwatch.Stop();
+            _warmupStatus.WarmupDuration = stopwatch.Elapsed;
+            _warmupStatus.IsCancelled = wasCancelled;
+
+            var completedTarget = !wasCancelled
+                && !circuitBreakerOpened
+                && LifecycleState == PoolLifecycleState.Running
+                && _warmupStatus.ObjectsCreated >= objectsToCreate;
+
+            _warmupStatus.IsWarmedUp = completedTarget;
+            _warmupStatus.IsPartiallyWarmedUp = !completedTarget && _warmupStatus.ObjectsCreated > 0;
+            _warmupStatus.CompletedAt = DateTime.UtcNow;
+
+            if (wasCancelled)
+            {
+                Logger?.LogInformation("Pool warm-up cancelled after creating {Created}/{Target} objects in {Duration}ms",
+                    _warmupStatus.ObjectsCreated,
+                    targetSize,
+                    stopwatch.ElapsedMilliseconds);
+            }
+            else
+            {
+                Logger?.LogInformation(
+                    "Pool warm-up completed: created {Created}/{Target} objects in {Duration}ms",
+                    _warmupStatus.ObjectsCreated,
+                    targetSize,
+                    stopwatch.ElapsedMilliseconds);
+            }
+        }
+
+        private async Task ProcessWarmupBatchAsync(
+            List<Task<T?>> tasks,
+            object errorsLock,
+            Action markCancelled,
+            Action markCircuitBreakerOpen)
+        {
+            if (tasks.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
             catch (OperationCanceledException)
             {
-                Logger?.LogInformation("Pool warm-up cancelled after creating {Created} objects", _warmupStatus.ObjectsCreated);
+                markCancelled();
             }
             catch (CircuitBreakerOpenException ex)
             {
+                markCircuitBreakerOpen();
                 Logger?.LogWarning("Pool warm-up interrupted by circuit breaker: {Message}", ex.Message);
                 lock (errorsLock)
                 {
                     _warmupStatus.Errors.Add($"Circuit breaker open: {ex.Message}");
                 }
             }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger?.LogError(ex, "Unexpected error during pool warm-up batch");
+                lock (errorsLock)
+                {
+                    _warmupStatus.Errors.Add($"Warm-up error: {ex.Message}");
+                }
+            }
 
-            stopwatch.Stop();
-            _warmupStatus.WarmupDuration = stopwatch.Elapsed;
-            _warmupStatus.IsWarmedUp = true;
-            _warmupStatus.CompletedAt = DateTime.UtcNow;
+            foreach (var task in tasks)
+            {
+                if (task.IsCanceled)
+                {
+                    markCancelled();
+                    continue;
+                }
 
-            Logger?.LogInformation(
-                "Pool warm-up completed: created {Created}/{Target} objects in {Duration}ms",
-                _warmupStatus.ObjectsCreated,
-                targetSize,
-                stopwatch.ElapsedMilliseconds);
+                if (task.IsFaulted)
+                {
+                    var exception = task.Exception?.GetBaseException();
+                    if (exception is CircuitBreakerOpenException cbEx)
+                    {
+                        markCircuitBreakerOpen();
+                        lock (errorsLock)
+                        {
+                            if (!_warmupStatus.Errors.Contains($"Circuit breaker open: {cbEx.Message}"))
+                            {
+                                _warmupStatus.Errors.Add($"Circuit breaker open: {cbEx.Message}");
+                            }
+                        }
+                    }
+                    else if (exception is not null)
+                    {
+                        lock (errorsLock)
+                        {
+                            _warmupStatus.Errors.Add($"Factory error: {exception.Message}");
+                        }
+                    }
+
+                    continue;
+                }
+
+                var newObj = task.Result;
+                if (newObj is null)
+                {
+                    continue;
+                }
+
+                if (LifecycleState != PoolLifecycleState.Running)
+                {
+                    await DisposeObjectAsync(newObj).ConfigureAwait(false);
+                    continue;
+                }
+
+                await OnObjectCreatedAsync(newObj).ConfigureAwait(false);
+                if (!PoolingPolicy.TryAdd(newObj, Configuration.MaxPoolSize))
+                {
+                    OnObjectDiscarded(newObj);
+                    if (Configuration.UseAsyncDisposal)
+                    {
+                        await DisposeObjectAsync(newObj).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        DisposeObject(newObj);
+                    }
+                    continue;
+                }
+
+                if (LifecycleState != PoolLifecycleState.Running)
+                {
+                    await DrainIdleObjectsAsync().ConfigureAwait(false);
+                    TryFinalizeDrain();
+                    continue;
+                }
+
+                SignalAvailability();
+                _warmupStatus.ObjectsCreated++;
+            }
+
+            tasks.Clear();
         }
 
         /// <summary>

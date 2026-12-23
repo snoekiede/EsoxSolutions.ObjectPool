@@ -37,6 +37,12 @@ namespace EsoxSolutions.ObjectPool.Pools
         private int _activeCount;
 
         /// <summary>
+        /// Tracks in-flight return and idle-object disposal operations so shutdown cannot finalize
+        /// while cleanup hooks or async disposal are still executing.
+        /// </summary>
+        private int _pendingCleanupCount;
+
+        /// <summary>
         /// Gets the current number of active (checked-out) objects in O(1) without locking the active dictionary.
         /// </summary>
         protected int ActiveObjectCount => Volatile.Read(ref _activeCount);
@@ -421,15 +427,22 @@ namespace EsoxSolutions.ObjectPool.Pools
 
             var unwrapped = obj.Unwrap();
 
+            // Register this return operation before releasing the active lease so concurrent
+            // ShutdownAsync / DisposeAsync cannot finalize while return hooks or disposal are still running.
+            Interlocked.Increment(ref _pendingCleanupCount);
+            var leaseReleased = false;
+
             try
             {
-                // Atomically validate pool ownership and lease identity before removing from active objects.
+                // Atomically validate pool ownership and lease identity before accepting the return.
+                // A rejected lease must NOT be marked returned so its true owning pool can still reclaim it.
                 if (!TryReleaseActiveLease(obj, unwrapped))
                 {
                     Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
                     throw new NoObjectsInPoolException(PoolConstants.Messages.ObjectNotInPool);
                 }
 
+                leaseReleased = true;
                 ReleaseActiveSlotSafe();
                 OnObjectReturned(unwrapped);
 
@@ -439,7 +452,6 @@ namespace EsoxSolutions.ObjectPool.Pools
                     OnObjectDiscarded(unwrapped);
                     DisposeObject(unwrapped);
                     UpdateStatisticsOnReturn();
-                    TryFinalizeDrain();
                     return;
                 }
 
@@ -471,7 +483,6 @@ namespace EsoxSolutions.ObjectPool.Pools
                 {
                     DrainIdleObjectsSync();
                     UpdateStatisticsOnReturn();
-                    TryFinalizeDrain();
                     return;
                 }
 
@@ -483,7 +494,15 @@ namespace EsoxSolutions.ObjectPool.Pools
             }
             finally
             {
-                obj.MarkReturned();
+                if (leaseReleased)
+                {
+                    obj.MarkReturned();
+                }
+
+                if (Interlocked.Decrement(ref _pendingCleanupCount) == 0)
+                {
+                    TryFinalizeDrain();
+                }
             }
         }
 
@@ -499,15 +518,22 @@ namespace EsoxSolutions.ObjectPool.Pools
 
             var unwrapped = obj.Unwrap();
 
+            // Register this return operation before releasing the active lease so concurrent
+            // ShutdownAsync / DisposeAsync cannot finalize while async hooks or disposal are still running.
+            Interlocked.Increment(ref _pendingCleanupCount);
+            var leaseReleased = false;
+
             try
             {
-                // Atomically validate pool ownership and lease identity before removing from active objects.
+                // Atomically validate pool ownership and lease identity before accepting the return.
+                // A rejected lease must NOT be marked returned so its true owning pool can still reclaim it.
                 if (!TryReleaseActiveLease(obj, unwrapped))
                 {
                     Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
                     throw new NoObjectsInPoolException(PoolConstants.Messages.ObjectNotInPool);
                 }
 
+                leaseReleased = true;
                 ReleaseActiveSlotSafe();
                 await OnObjectReturnedAsync(unwrapped).ConfigureAwait(false);
 
@@ -517,7 +543,6 @@ namespace EsoxSolutions.ObjectPool.Pools
                     OnObjectDiscarded(unwrapped);
                     await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
                     UpdateStatisticsOnReturn();
-                    TryFinalizeDrain();
                     return;
                 }
 
@@ -549,7 +574,6 @@ namespace EsoxSolutions.ObjectPool.Pools
                 {
                     await DrainIdleObjectsAsync().ConfigureAwait(false);
                     UpdateStatisticsOnReturn();
-                    TryFinalizeDrain();
                     return;
                 }
 
@@ -561,7 +585,15 @@ namespace EsoxSolutions.ObjectPool.Pools
             }
             finally
             {
-                obj.MarkReturned();
+                if (leaseReleased)
+                {
+                    obj.MarkReturned();
+                }
+
+                if (Interlocked.Decrement(ref _pendingCleanupCount) == 0)
+                {
+                    TryFinalizeDrain();
+                }
             }
         }
 
@@ -935,11 +967,13 @@ namespace EsoxSolutions.ObjectPool.Pools
 
         /// <summary>
         /// Transitions the pool from <see cref="PoolLifecycleState.Draining"/> to <see cref="PoolLifecycleState.Disposed"/>
-        /// if no active objects remain.
+        /// if no active objects and no in-flight cleanup operations remain.
         /// </summary>
         protected void TryFinalizeDrain()
         {
-            if (LifecycleState == PoolLifecycleState.Draining && ActiveObjects.IsEmpty)
+            if (LifecycleState == PoolLifecycleState.Draining
+                && ActiveObjects.IsEmpty
+                && Volatile.Read(ref _pendingCleanupCount) == 0)
             {
                 FinalizeDisposal();
             }
@@ -950,11 +984,22 @@ namespace EsoxSolutions.ObjectPool.Pools
         /// </summary>
         protected void DrainIdleObjectsSync()
         {
-            while (PoolingPolicy.TryTake(out var obj))
+            Interlocked.Increment(ref _pendingCleanupCount);
+            try
             {
-                if (obj is not null)
+                while (PoolingPolicy.TryTake(out var obj))
                 {
-                    DisposeObject(obj);
+                    if (obj is not null)
+                    {
+                        DisposeObject(obj);
+                    }
+                }
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref _pendingCleanupCount) == 0)
+                {
+                    TryFinalizeDrain();
                 }
             }
         }
@@ -964,11 +1009,22 @@ namespace EsoxSolutions.ObjectPool.Pools
         /// </summary>
         protected async ValueTask DrainIdleObjectsAsync()
         {
-            while (PoolingPolicy.TryTake(out var obj))
+            Interlocked.Increment(ref _pendingCleanupCount);
+            try
             {
-                if (obj is not null)
+                while (PoolingPolicy.TryTake(out var obj))
                 {
-                    await DisposeObjectAsync(obj).ConfigureAwait(false);
+                    if (obj is not null)
+                    {
+                        await DisposeObjectAsync(obj).ConfigureAwait(false);
+                    }
+                }
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref _pendingCleanupCount) == 0)
+                {
+                    TryFinalizeDrain();
                 }
             }
         }

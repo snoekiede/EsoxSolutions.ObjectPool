@@ -51,6 +51,29 @@ namespace EsoxSolutions.ObjectPool.Policies
         }
 
         /// <inheritdoc/>
+        public bool TryAdd(T item, int maximumCapacity)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            if (maximumCapacity <= 0)
+            {
+                return false;
+            }
+
+            lock (_lock)
+            {
+                if (_count >= maximumCapacity)
+                {
+                    return false;
+                }
+
+                var priority = _prioritySelector(item);
+                _priorityQueue.Enqueue(item, priority);
+                _count++;
+                return true;
+            }
+        }
+
+        /// <inheritdoc/>
         public bool TryTake(out T? item)
         {
             lock (_lock)
@@ -83,22 +106,38 @@ namespace EsoxSolutions.ObjectPool.Policies
                 bool found = false;
                 item = default;
 
-                while (_priorityQueue.TryDequeue(out var candidate, out var priority))
+                try
                 {
-                    if (!found && predicate(candidate))
+                    while (_priorityQueue.TryDequeue(out var candidate, out var priority))
                     {
-                        item = candidate;
-                        _count--;
-                        found = true;
-                        break;
+                        bool matched;
+                        try
+                        {
+                            matched = !found && predicate(candidate);
+                        }
+                        catch
+                        {
+                            skipped.Add((candidate, priority));
+                            throw;
+                        }
+
+                        if (matched)
+                        {
+                            item = candidate;
+                            _count--;
+                            found = true;
+                            break;
+                        }
+
+                        skipped.Add((candidate, priority));
                     }
-
-                    skipped.Add((candidate, priority));
                 }
-
-                foreach (var entry in skipped)
+                finally
                 {
-                    _priorityQueue.Enqueue(entry.Item, entry.Priority);
+                    foreach (var entry in skipped)
+                    {
+                        _priorityQueue.Enqueue(entry.Item, entry.Priority);
+                    }
                 }
 
                 return found;

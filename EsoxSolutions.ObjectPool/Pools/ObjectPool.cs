@@ -22,9 +22,24 @@ namespace EsoxSolutions.ObjectPool.Pools
         protected readonly IPoolingPolicy<T> PoolingPolicy;
         
         /// <summary>
-        /// A concurrent dictionary of active objects for efficient O(1) lookups
+        /// A concurrent dictionary of active objects mapped to their active lease identifiers for O(1) ownership validation.
         /// </summary>
-        protected ConcurrentDictionary<T, byte> ActiveObjects;
+        protected ConcurrentDictionary<T, long> ActiveObjects;
+
+        /// <summary>
+        /// Monotonic generator for globally unique, non-zero lease identifiers.
+        /// </summary>
+        private static long s_nextLeaseId;
+
+        /// <summary>
+        /// Lock-free counter of currently active objects, avoiding full-table locks on <see cref="ActiveObjects"/>.Count.
+        /// </summary>
+        private int _activeCount;
+
+        /// <summary>
+        /// Gets the current number of active (checked-out) objects in O(1) without locking the active dictionary.
+        /// </summary>
+        protected int ActiveObjectCount => Volatile.Read(ref _activeCount);
 
         /// <summary>
         /// Atomically limits the number of active objects, including objects being created.
@@ -47,14 +62,29 @@ namespace EsoxSolutions.ObjectPool.Pools
         protected readonly ILogger? Logger;
 
         /// <summary>
-        /// Signals waiting callers that an object or active slot has become available.
+        /// Signals waiting callers that an object or active slot has become available without accumulating stale signals.
         /// </summary>
-        protected readonly SemaphoreSlim _availabilitySignal = new(0, int.MaxValue);
+        private readonly AvailabilitySignal _availabilitySignal = new();
 
         /// <summary>
-        /// Flag to track if the pool has been disposed. Volatile ensures cross-thread visibility.
+        /// Atomic lifecycle state backing field (<see cref="PoolLifecycleState"/>).
         /// </summary>
-        protected volatile bool Disposed;
+        private int _lifecycleState = (int)PoolLifecycleState.Running;
+
+        /// <summary>
+        /// Completed once all active objects have been drained and the pool transitions to <see cref="PoolLifecycleState.Disposed"/>.
+        /// </summary>
+        private readonly TaskCompletionSource<bool> _drainCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>
+        /// Gets the current lifecycle state of the pool.
+        /// </summary>
+        public PoolLifecycleState LifecycleState => (PoolLifecycleState)Volatile.Read(ref _lifecycleState);
+
+        /// <summary>
+        /// Indicates whether the pool is no longer accepting new acquisitions (<see cref="PoolLifecycleState.Draining"/> or <see cref="PoolLifecycleState.Disposed"/>).
+        /// </summary>
+        protected bool Disposed => LifecycleState != PoolLifecycleState.Running;
         
         /// <summary>
         /// Constructor for the object pool
@@ -85,7 +115,9 @@ namespace EsoxSolutions.ObjectPool.Pools
         {
             ArgumentNullException.ThrowIfNull(initialObjects);
 
-            this.Configuration = configuration ?? new PoolConfiguration();
+            var sourceConfiguration = configuration ?? new PoolConfiguration();
+            sourceConfiguration.Validate();
+            this.Configuration = sourceConfiguration.CreateSnapshot();
             this.Logger = logger;
 
             if (initialObjects.Count > this.Configuration.MaxPoolSize)
@@ -94,7 +126,7 @@ namespace EsoxSolutions.ObjectPool.Pools
                     initialObjects.Count, this.Configuration.MaxPoolSize));
             }
 
-            this.ActiveObjects = new ConcurrentDictionary<T, byte>(ReferenceOrValueEqualityComparer<T>.Instance);
+            this.ActiveObjects = new ConcurrentDictionary<T, long>(ReferenceOrValueEqualityComparer<T>.Instance);
             this.ActiveObjectSlots = new SemaphoreSlim(this.Configuration.MaxActiveObjects, this.Configuration.MaxActiveObjects);
 
             var prioritySelector = ResolvePrioritySelector(this.Configuration);
@@ -135,34 +167,59 @@ namespace EsoxSolutions.ObjectPool.Pools
 
             Logger?.LogDebug(PoolConstants.Messages.AttemptingToGetObjectFromPoolAvailableCount, PoolingPolicy.Count);
 
-            if (!this.ActiveObjectSlots.Wait(0))
+            if (!TryAcquireActiveSlot())
             {
+                if (Disposed) throw new ObjectDisposedException(GetType().Name);
                 Logger?.LogWarning(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects);
                 throw new InvalidOperationException(string.Format(PoolConstants.Messages.MaxActiveLimitFormat, 
                     Configuration.MaxActiveObjects));
             }
 
-            if (!this.PoolingPolicy.TryTake(out var result) || result is null)
+            var succeeded = false;
+            try
             {
-                this.ActiveObjectSlots.Release();
-                statistics.IncrementPoolEmpty();
-                Logger?.LogWarning(PoolConstants.Messages.PoolEmpty);
-                throw new NoObjectsInPoolException(PoolConstants.Messages.NoObjectsAvailable);
-            }
+                if (!this.PoolingPolicy.TryTake(out var result) || result is null)
+                {
+                    if (Disposed) throw new ObjectDisposedException(GetType().Name);
+                    statistics.IncrementPoolEmpty();
+                    Logger?.LogWarning(PoolConstants.Messages.PoolEmpty);
+                    throw new NoObjectsInPoolException(PoolConstants.Messages.NoObjectsAvailable);
+                }
 
-            if (!this.ActiveObjects.TryAdd(result, 0))
+                var leaseId = NextLeaseId();
+                if (!TryRegisterActiveLease(result, leaseId))
+                {
+                    this.PoolingPolicy.Add(result);
+                    throw new InvalidOperationException("The object could not be registered as active.");
+                }
+
+                if (LifecycleState != PoolLifecycleState.Running)
+                {
+                    if (TryRemoveActiveLease(result, leaseId))
+                    {
+                        DisposeObject(result);
+                    }
+
+                    TryFinalizeDrain();
+                    throw new ObjectDisposedException(GetType().Name);
+                }
+
+                OnObjectAcquired(result);
+                UpdateStatisticsOnRetrieve();
+                succeeded = true;
+
+                Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedFromPoolActiveAvailable,
+                    ActiveObjectCount, PoolingPolicy.Count);
+
+                return CreatePoolModel(result, leaseId);
+            }
+            finally
             {
-                this.PoolingPolicy.Add(result);
-                this.ActiveObjectSlots.Release();
-                throw new InvalidOperationException("The object could not be registered as active.");
+                if (!succeeded)
+                {
+                    ReleaseActiveSlotSafe();
+                }
             }
-
-            UpdateStatisticsOnRetrieve();
-
-            Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedFromPoolActiveAvailable,
-                ActiveObjects.Count, PoolingPolicy.Count);
-
-            return new PoolModel<T>(result, this);
         }
 
         /// <summary>
@@ -178,36 +235,178 @@ namespace EsoxSolutions.ObjectPool.Pools
                 return false;
             }
 
-            if (!this.ActiveObjectSlots.Wait(0))
+            if (!TryAcquireActiveSlot())
             {
                 Logger?.LogDebug(PoolConstants.Messages.CannotGetObjectActiveObjectsLimitMaxactiveReached, Configuration.MaxActiveObjects);
                 poolModel = null;
                 return false;
             }
 
-            if (!this.PoolingPolicy.TryTake(out var result) || result is null)
+            var succeeded = false;
+            try
             {
-                this.ActiveObjectSlots.Release();
-                statistics.IncrementPoolEmpty();
-                Logger?.LogDebug(PoolConstants.Messages.NoAvailableObjects);
-                poolModel = null;
-                return false;
+                if (!this.PoolingPolicy.TryTake(out var result) || result is null)
+                {
+                    if (!Disposed)
+                    {
+                        statistics.IncrementPoolEmpty();
+                    }
+                    Logger?.LogDebug(PoolConstants.Messages.NoAvailableObjects);
+                    poolModel = null;
+                    return false;
+                }
+
+                var leaseId = NextLeaseId();
+                if (!TryRegisterActiveLease(result, leaseId))
+                {
+                    this.PoolingPolicy.Add(result);
+                    poolModel = null;
+                    return false;
+                }
+
+                if (LifecycleState != PoolLifecycleState.Running)
+                {
+                    if (TryRemoveActiveLease(result, leaseId))
+                    {
+                        DisposeObject(result);
+                    }
+
+                    TryFinalizeDrain();
+                    poolModel = null;
+                    return false;
+                }
+
+                OnObjectAcquired(result);
+                UpdateStatisticsOnRetrieve();
+
+                poolModel = CreatePoolModel(result, leaseId);
+                succeeded = true;
+                Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedSuccessfullyActiveAvailable,
+                    ActiveObjectCount, PoolingPolicy.Count);
+                return true;
+            }
+            finally
+            {
+                if (!succeeded)
+                {
+                    ReleaseActiveSlotSafe();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Invoked when a pooled object is acquired for use.
+        /// </summary>
+        /// <param name="item">The acquired object.</param>
+        protected virtual void OnObjectAcquired(T item)
+        {
+        }
+
+        /// <summary>
+        /// Invoked when a new pooled object is created by a derived pool.
+        /// </summary>
+        /// <param name="item">The newly created object.</param>
+        protected virtual void OnObjectCreated(T item)
+        {
+        }
+
+        /// <summary>
+        /// Asynchronously invoked when a new pooled object is created by a derived pool.
+        /// </summary>
+        /// <param name="item">The newly created object.</param>
+        protected virtual ValueTask OnObjectCreatedAsync(T item)
+        {
+            OnObjectCreated(item);
+            return ValueTask.CompletedTask;
+        }
+
+        /// <summary>
+        /// Invoked when an active object is returned to the pool, prior to validation and re-pooling.
+        /// </summary>
+        /// <param name="item">The returned object.</param>
+        protected virtual void OnObjectReturned(T item)
+        {
+        }
+
+        /// <summary>
+        /// Asynchronously invoked when an active object is returned to the pool, prior to validation and re-pooling.
+        /// </summary>
+        /// <param name="item">The returned object.</param>
+        protected virtual ValueTask OnObjectReturnedAsync(T item)
+        {
+            OnObjectReturned(item);
+            return ValueTask.CompletedTask;
+        }
+
+        /// <summary>
+        /// Invoked when a returned object fails validation before being discarded.
+        /// </summary>
+        /// <param name="item">The object that failed validation.</param>
+        protected virtual void OnObjectValidationFailed(T item)
+        {
+        }
+
+        /// <summary>
+        /// Invoked immediately before a validated object is inserted back into the pooling policy.
+        /// </summary>
+        /// <param name="item">The object about to be re-pooled.</param>
+        protected virtual void OnBeforeRePool(T item)
+        {
+        }
+
+        /// <summary>
+        /// Invoked when a returned object is discarded instead of re-pooled (e.g., draining, failed validation, or capacity exceeded).
+        /// </summary>
+        /// <param name="item">The discarded object.</param>
+        protected virtual void OnObjectDiscarded(T item)
+        {
+        }
+
+        private bool ValidateForReturnSync(T item)
+        {
+            if (!Configuration.HasSyncValidator)
+            {
+                return true;
             }
 
-            if (!this.ActiveObjects.TryAdd(result, 0))
+            try
             {
-                this.PoolingPolicy.Add(result);
-                this.ActiveObjectSlots.Release();
-                poolModel = null;
+                return Configuration.ValidateSync(item);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger?.LogError(ex, "Validation function threw; discarding object");
                 return false;
             }
+        }
 
-            UpdateStatisticsOnRetrieve();
+        private async ValueTask<bool> ValidateForReturnAsync(T item)
+        {
+            if (Configuration.HasAsyncValidator)
+            {
+                try
+                {
+                    return await Configuration.ValidateAsync(item).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Logger?.LogError(ex, "Async validation function threw; discarding object");
+                    return false;
+                }
+            }
 
-            poolModel = new PoolModel<T>(result, this);
-            Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedSuccessfullyActiveAvailable,
-                ActiveObjects.Count, PoolingPolicy.Count);
-            return true;
+            return ValidateForReturnSync(item);
+        }
+
+        private ValueTask DisposeDiscardedAsync(T item)
+        {
+            if (Configuration.UseAsyncDisposal)
+            {
+                return DisposeObjectAsync(item);
+            }
+
+            DisposeObject(item);
+            return ValueTask.CompletedTask;
         }
 
         /// <summary>
@@ -218,59 +417,69 @@ namespace EsoxSolutions.ObjectPool.Pools
         public virtual void ReturnObject(PoolModel<T> obj)
         {
             ArgumentNullException.ThrowIfNull(obj);
-            if (Disposed) throw new ObjectDisposedException(GetType().Name);
+            if (LifecycleState == PoolLifecycleState.Disposed) throw new ObjectDisposedException(GetType().Name);
 
             var unwrapped = obj.Unwrap();
 
             try
             {
-                // Use TryRemove directly to avoid ContainsKey + TryRemove TOCTOU race.
-                if (!this.ActiveObjects.TryRemove(unwrapped, out _))
+                // Atomically validate pool ownership and lease identity before removing from active objects.
+                if (!TryReleaseActiveLease(obj, unwrapped))
                 {
                     Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
                     throw new NoObjectsInPoolException(PoolConstants.Messages.ObjectNotInPool);
                 }
 
-                this.ActiveObjectSlots.Release();
+                ReleaseActiveSlotSafe();
+                OnObjectReturned(unwrapped);
 
-                // Validate object if configured
-                if (Configuration.HasSyncValidator)
+                // If the pool is draining or disposed, dispose the returned object instead of re-pooling it.
+                if (LifecycleState != PoolLifecycleState.Running)
                 {
-                    bool valid;
-                    try { valid = Configuration.ValidateSync(unwrapped); }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        Logger?.LogError(ex, "Validation function threw; discarding object");
-                        valid = false;
-                    }
-
-                    if (!valid)
-                    {
-                        Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
-                        DisposeObject(unwrapped);
-                        _availabilitySignal.Release();
-                        UpdateStatisticsOnReturn();
-                        return;
-                    }
+                    OnObjectDiscarded(unwrapped);
+                    DisposeObject(unwrapped);
+                    UpdateStatisticsOnReturn();
+                    TryFinalizeDrain();
+                    return;
                 }
 
-                // Check if we're exceeding pool size limit
-                if (this.PoolingPolicy.Count >= Configuration.MaxPoolSize)
+                if (!ValidateForReturnSync(unwrapped))
                 {
-                    Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+                    Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                    OnObjectValidationFailed(unwrapped);
+                    OnObjectDiscarded(unwrapped);
                     DisposeObject(unwrapped);
-                    _availabilitySignal.Release();
+                    SignalAvailability();
                     UpdateStatisticsOnReturn();
                     return;
                 }
 
-                this.PoolingPolicy.Add(unwrapped);
-                _availabilitySignal.Release();
+                OnBeforeRePool(unwrapped);
 
+                // Atomically check capacity and re-pool
+                if (!this.PoolingPolicy.TryAdd(unwrapped, Configuration.MaxPoolSize))
+                {
+                    Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+                    OnObjectDiscarded(unwrapped);
+                    DisposeObject(unwrapped);
+                    SignalAvailability();
+                    UpdateStatisticsOnReturn();
+                    return;
+                }
+
+                if (LifecycleState != PoolLifecycleState.Running)
+                {
+                    DrainIdleObjectsSync();
+                    UpdateStatisticsOnReturn();
+                    TryFinalizeDrain();
+                    return;
+                }
+
+                SignalAvailability();
                 UpdateStatisticsOnReturn();
 
                 Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-                    ActiveObjects.Count, PoolingPolicy.Count);
+                    ActiveObjectCount, PoolingPolicy.Count);
             }
             finally
             {
@@ -286,100 +495,69 @@ namespace EsoxSolutions.ObjectPool.Pools
         public virtual async ValueTask ReturnObjectAsync(PoolModel<T> obj)
         {
             ArgumentNullException.ThrowIfNull(obj);
-            if (Disposed) throw new ObjectDisposedException(GetType().Name);
+            if (LifecycleState == PoolLifecycleState.Disposed) throw new ObjectDisposedException(GetType().Name);
 
             var unwrapped = obj.Unwrap();
 
             try
             {
-                // Use TryRemove directly to avoid ContainsKey + TryRemove TOCTOU race.
-                if (!this.ActiveObjects.TryRemove(unwrapped, out _))
+                // Atomically validate pool ownership and lease identity before removing from active objects.
+                if (!TryReleaseActiveLease(obj, unwrapped))
                 {
                     Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
                     throw new NoObjectsInPoolException(PoolConstants.Messages.ObjectNotInPool);
                 }
 
-                this.ActiveObjectSlots.Release();
+                ReleaseActiveSlotSafe();
+                await OnObjectReturnedAsync(unwrapped).ConfigureAwait(false);
 
-                // Async validation takes precedence
-                if (Configuration.HasAsyncValidator)
+                // If the pool is draining or disposed, dispose the returned object instead of re-pooling it.
+                if (LifecycleState != PoolLifecycleState.Running)
                 {
-                    bool isValid;
-                    try { isValid = await Configuration.ValidateAsync(unwrapped).ConfigureAwait(false); }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        Logger?.LogError(ex, "Async validation function threw; discarding object");
-                        isValid = false;
-                    }
-
-                    if (!isValid)
-                    {
-                        Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
-                        if (Configuration.UseAsyncDisposal)
-                        {
-                            await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            DisposeObject(unwrapped);
-                        }
-                        _availabilitySignal.Release();
-                        UpdateStatisticsOnReturn();
-                        return;
-                    }
-                }
-                // Fall back to sync validation if no async validation
-                else if (Configuration.HasSyncValidator)
-                {
-                    bool valid;
-                    try { valid = Configuration.ValidateSync(unwrapped); }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        Logger?.LogError(ex, "Validation function threw; discarding object");
-                        valid = false;
-                    }
-
-                    if (!valid)
-                    {
-                        Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
-                        if (Configuration.UseAsyncDisposal)
-                        {
-                            await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            DisposeObject(unwrapped);
-                        }
-                        _availabilitySignal.Release();
-                        UpdateStatisticsOnReturn();
-                        return;
-                    }
+                    OnObjectDiscarded(unwrapped);
+                    await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
+                    UpdateStatisticsOnReturn();
+                    TryFinalizeDrain();
+                    return;
                 }
 
-                // Check if we're exceeding pool size limit
-                if (this.PoolingPolicy.Count >= Configuration.MaxPoolSize)
+                if (!await ValidateForReturnAsync(unwrapped).ConfigureAwait(false))
                 {
-                    Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
-                    if (Configuration.UseAsyncDisposal)
-                    {
-                        await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        DisposeObject(unwrapped);
-                    }
-                    _availabilitySignal.Release();
+                    Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                    OnObjectValidationFailed(unwrapped);
+                    OnObjectDiscarded(unwrapped);
+                    await DisposeDiscardedAsync(unwrapped).ConfigureAwait(false);
+                    SignalAvailability();
                     UpdateStatisticsOnReturn();
                     return;
                 }
 
-                this.PoolingPolicy.Add(unwrapped);
-                _availabilitySignal.Release();
+                OnBeforeRePool(unwrapped);
 
+                // Atomically check capacity and re-pool
+                if (!this.PoolingPolicy.TryAdd(unwrapped, Configuration.MaxPoolSize))
+                {
+                    Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+                    OnObjectDiscarded(unwrapped);
+                    await DisposeDiscardedAsync(unwrapped).ConfigureAwait(false);
+                    SignalAvailability();
+                    UpdateStatisticsOnReturn();
+                    return;
+                }
+
+                if (LifecycleState != PoolLifecycleState.Running)
+                {
+                    await DrainIdleObjectsAsync().ConfigureAwait(false);
+                    UpdateStatisticsOnReturn();
+                    TryFinalizeDrain();
+                    return;
+                }
+
+                SignalAvailability();
                 UpdateStatisticsOnReturn();
 
                 Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-                    ActiveObjects.Count, PoolingPolicy.Count);
+                    ActiveObjectCount, PoolingPolicy.Count);
             }
             finally
             {
@@ -392,10 +570,14 @@ namespace EsoxSolutions.ObjectPool.Pools
         /// </summary>
         protected void UpdateStatisticsOnRetrieve()
         {
+            var activeCount = ActiveObjectCount;
             statistics.IncrementRetrieved();
-            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
-            statistics.CurrentAvailableObjects = this.PoolingPolicy.Count;
-            statistics.UpdatePeakIfHigher(statistics.CurrentActiveObjects);
+            statistics.CurrentActiveObjects = activeCount;
+            statistics.UpdatePeakIfHigher(activeCount);
+            if (Configuration.EnableDetailedStatistics)
+            {
+                statistics.CurrentAvailableObjects = this.PoolingPolicy.Count;
+            }
         }
 
         /// <summary>
@@ -404,8 +586,11 @@ namespace EsoxSolutions.ObjectPool.Pools
         protected void UpdateStatisticsOnReturn()
         {
             statistics.IncrementReturned();
-            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
-            statistics.CurrentAvailableObjects = this.PoolingPolicy.Count;
+            statistics.CurrentActiveObjects = ActiveObjectCount;
+            if (Configuration.EnableDetailedStatistics)
+            {
+                statistics.CurrentAvailableObjects = this.PoolingPolicy.Count;
+            }
         }
 
         /// <summary>
@@ -420,7 +605,7 @@ namespace EsoxSolutions.ObjectPool.Pools
         {
             get
             {
-                statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+                statistics.CurrentActiveObjects = ActiveObjectCount;
                 statistics.CurrentAvailableObjects = this.PoolingPolicy.Count;
                 return statistics;
             }
@@ -437,7 +622,7 @@ namespace EsoxSolutions.ObjectPool.Pools
             {
                 var utilizationPct = UtilizationPercentage;
                 var hasAvailableObjects = PoolingPolicy.Count > 0;
-                var notOverCapacity = ActiveObjects.Count < Configuration.MaxActiveObjects;
+                var notOverCapacity = ActiveObjectCount < Configuration.MaxActiveObjects;
                 
                 return hasAvailableObjects && notOverCapacity && utilizationPct < PoolConstants.Thresholds.CriticalUtilizationThreshold;
             }
@@ -453,7 +638,7 @@ namespace EsoxSolutions.ObjectPool.Pools
                 var totalCapacity = Math.Min(Configuration.MaxActiveObjects, Configuration.MaxPoolSize);
                 if (totalCapacity == int.MaxValue) return 0.0; // Unlimited capacity
                 
-                return (double)ActiveObjects.Count / totalCapacity * 100.0;
+                return (double)ActiveObjectCount / totalCapacity * 100.0;
             }
         }
 
@@ -463,7 +648,7 @@ namespace EsoxSolutions.ObjectPool.Pools
         public PoolHealthStatus GetHealthStatus()
         {
             var availableCount = PoolingPolicy.Count;
-            var activeCount = ActiveObjects.Count;
+            var activeCount = ActiveObjectCount;
             var status = new PoolHealthStatus
             {
                 UtilizationPercentage = UtilizationPercentage,
@@ -508,6 +693,26 @@ namespace EsoxSolutions.ObjectPool.Pools
         #endregion
 
         /// <summary>
+        /// Captures the current availability notification version prior to attempting an acquisition.
+        /// </summary>
+        /// <returns>The current availability version token.</returns>
+        protected long CaptureAvailabilityVersion() => _availabilitySignal.CaptureVersion();
+
+        /// <summary>
+        /// Signals currently waiting asynchronous consumers that an object or active slot has become available.
+        /// </summary>
+        protected void SignalAvailability() => _availabilitySignal.Signal();
+
+        /// <summary>
+        /// Waits until availability changes past <paramref name="observedVersion"/>, the pool is disposed,
+        /// or <paramref name="cancellationToken"/> is cancelled.
+        /// </summary>
+        /// <param name="observedVersion">The version captured via <see cref="CaptureAvailabilityVersion"/> before the failed retrieval attempt.</param>
+        /// <param name="cancellationToken">Token used to cancel or time out the wait.</param>
+        protected Task WaitForAvailabilityAsync(long observedVersion, CancellationToken cancellationToken) =>
+            _availabilitySignal.WaitAsync(observedVersion, cancellationToken);
+
+        /// <summary>
         /// Asynchronously get an object from the pool
         /// </summary>
         /// <param name="timeout">Maximum time to wait for an object</param>
@@ -523,7 +728,8 @@ namespace EsoxSolutions.ObjectPool.Pools
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            // Try once without waiting before entering the semaphore loop.
+            // Capture version before the fast-path attempt so a concurrent return cannot be missed.
+            var observedVersion = CaptureAvailabilityVersion();
             if (TryGetObject(out var poolModel))
             {
                 Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
@@ -535,12 +741,9 @@ namespace EsoxSolutions.ObjectPool.Pools
 
             while (true)
             {
-                bool signalled;
                 try
                 {
-                    signalled = await _availabilitySignal
-                        .WaitAsync(effectiveTimeout, timeoutCts.Token)
-                        .ConfigureAwait(false);
+                    await WaitForAvailabilityAsync(observedVersion, timeoutCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -554,20 +757,16 @@ namespace EsoxSolutions.ObjectPool.Pools
                     throw new TimeoutException(string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
                 }
 
-                if (!signalled)
-                {
-                    Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout);
-                    throw new TimeoutException(string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
-                }
-
+                if (Disposed) throw new ObjectDisposedException(GetType().Name);
                 cancellationToken.ThrowIfCancellationRequested();
 
+                observedVersion = CaptureAvailabilityVersion();
                 if (TryGetObject(out poolModel))
                 {
                     Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
                     return poolModel!;
                 }
-                // Another thread consumed the object; loop and wait again.
+                // Another thread consumed the object; wait for the next availability version.
             }
         }
 
@@ -582,7 +781,7 @@ namespace EsoxSolutions.ObjectPool.Pools
             {
                 [PoolConstants.Metrics.RetrievedTotal] = statistics.TotalObjectsRetrieved,
                 [PoolConstants.Metrics.ReturnedTotal] = statistics.TotalObjectsReturned,
-                [PoolConstants.Metrics.ActiveCurrent] = ActiveObjects.Count,
+                [PoolConstants.Metrics.ActiveCurrent] = ActiveObjectCount,
                 [PoolConstants.Metrics.AvailableCurrent] = PoolingPolicy.Count,
                 [PoolConstants.Metrics.ActivePeak] = statistics.PeakActiveObjects,
                 [PoolConstants.Metrics.EmptyEventsTotal] = statistics.PoolEmptyCount,
@@ -621,7 +820,7 @@ namespace EsoxSolutions.ObjectPool.Pools
         public void ResetMetrics()
         {
             Logger?.LogInformation(PoolConstants.Messages.ResettingMetrics);
-            statistics.Reset(ActiveObjects.Count, PoolingPolicy.Count);
+            statistics.Reset(ActiveObjectCount, PoolingPolicy.Count);
         }
 
         #endregion
@@ -629,36 +828,271 @@ namespace EsoxSolutions.ObjectPool.Pools
         #region IDisposable and IAsyncDisposable Implementation
 
         /// <summary>
-        /// Asynchronously disposes the object pool and all pooled objects.
-        /// Prefers IAsyncDisposable over IDisposable when available.
+        /// Generates a unique, non-zero lease identifier for a newly acquired <see cref="PoolModel{T}"/>.
+        /// </summary>
+        protected static long NextLeaseId()
+        {
+            long id;
+            do
+            {
+                id = Interlocked.Increment(ref s_nextLeaseId);
+            } while (id == 0);
+
+            return id;
+        }
+
+        /// <summary>
+        /// Creates a <see cref="PoolModel{T}"/> bound to this pool and the specified lease identifier.
+        /// </summary>
+        protected PoolModel<T> CreatePoolModel(T value, long leaseId) => new(value, this, leaseId);
+
+        /// <summary>
+        /// Registers an active object lease and increments <see cref="ActiveObjectCount"/> atomically.
+        /// </summary>
+        protected bool TryRegisterActiveLease(T item, long leaseId)
+        {
+            if (this.ActiveObjects.TryAdd(item, leaseId))
+            {
+                Interlocked.Increment(ref _activeCount);
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Atomically removes the specified object and lease identifier from <see cref="ActiveObjects"/>
+        /// and decrements <see cref="ActiveObjectCount"/> if removed.
+        /// </summary>
+        protected bool TryRemoveActiveLease(T item, long leaseId)
+        {
+            if (this.ActiveObjects.TryRemove(new KeyValuePair<T, long>(item, leaseId)))
+            {
+                Interlocked.Decrement(ref _activeCount);
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Atomically validates that <paramref name="obj"/> belongs to this pool and matches the active lease
+        /// for <paramref name="unwrapped"/>, removing it from <see cref="ActiveObjects"/> if valid.
+        /// </summary>
+        protected bool TryReleaseActiveLease(PoolModel<T> obj, T unwrapped)
+        {
+            if (!ReferenceEquals(obj.Pool, this) || obj.LeaseId == 0)
+            {
+                return false;
+            }
+
+            return TryRemoveActiveLease(unwrapped, obj.LeaseId);
+        }
+
+        /// <summary>
+        /// Attempts to reserve an active object slot, returning false if capacity is exhausted or the pool is disposed.
+        /// </summary>
+        protected bool TryAcquireActiveSlot()
+        {
+            try
+            {
+                return this.ActiveObjectSlots.Wait(0);
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Releases an active object slot, ignoring disposal races during concurrent shutdown.
+        /// </summary>
+        protected void ReleaseActiveSlotSafe()
+        {
+            try
+            {
+                this.ActiveObjectSlots.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Pool finalized concurrently during shutdown.
+            }
+        }
+
+        /// <summary>
+        /// Invoked exactly once when the pool transitions from <see cref="PoolLifecycleState.Running"/> to <see cref="PoolLifecycleState.Draining"/>.
+        /// </summary>
+        protected virtual void OnBeginDraining()
+        {
+        }
+
+        /// <summary>
+        /// Invoked exactly once when the pool transitions from <see cref="PoolLifecycleState.Draining"/> to <see cref="PoolLifecycleState.Disposed"/>.
+        /// </summary>
+        protected virtual void OnFinalizeDisposed()
+        {
+        }
+
+        /// <summary>
+        /// Transitions the pool from <see cref="PoolLifecycleState.Draining"/> to <see cref="PoolLifecycleState.Disposed"/>
+        /// if no active objects remain.
+        /// </summary>
+        protected void TryFinalizeDrain()
+        {
+            if (LifecycleState == PoolLifecycleState.Draining && ActiveObjects.IsEmpty)
+            {
+                FinalizeDisposal();
+            }
+        }
+
+        /// <summary>
+        /// Synchronously drains and disposes any idle objects currently stored in the pooling policy.
+        /// </summary>
+        protected void DrainIdleObjectsSync()
+        {
+            while (PoolingPolicy.TryTake(out var obj))
+            {
+                if (obj is not null)
+                {
+                    DisposeObject(obj);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Asynchronously drains and disposes any idle objects currently stored in the pooling policy.
+        /// </summary>
+        protected async ValueTask DrainIdleObjectsAsync()
+        {
+            while (PoolingPolicy.TryTake(out var obj))
+            {
+                if (obj is not null)
+                {
+                    await DisposeObjectAsync(obj).ConfigureAwait(false);
+                }
+            }
+        }
+
+        private bool TryEnterDraining()
+        {
+            if (Interlocked.CompareExchange(
+                    ref _lifecycleState,
+                    (int)PoolLifecycleState.Draining,
+                    (int)PoolLifecycleState.Running) != (int)PoolLifecycleState.Running)
+            {
+                return false;
+            }
+
+            OnBeginDraining();
+            _availabilitySignal.Dispose();
+            return true;
+        }
+
+        private void FinalizeDisposal()
+        {
+            if (Interlocked.CompareExchange(
+                    ref _lifecycleState,
+                    (int)PoolLifecycleState.Disposed,
+                    (int)PoolLifecycleState.Draining) == (int)PoolLifecycleState.Draining)
+            {
+                _drainCompleted.TrySetResult(true);
+                OnFinalizeDisposed();
+                ActiveObjectSlots.Dispose();
+            }
+        }
+
+        private async ValueTask ForceDisposeRemainingActiveObjectsAsync()
+        {
+            foreach (var entry in ActiveObjects)
+            {
+                if (TryRemoveActiveLease(entry.Key, entry.Value))
+                {
+                    await DisposeObjectAsync(entry.Key).ConfigureAwait(false);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Gracefully shuts down the pool by rejecting new acquisitions, disposing idle objects immediately,
+        /// and waiting up to <paramref name="timeout"/> for active objects to be returned and disposed before
+        /// force-disposing any remaining active objects.
+        /// </summary>
+        /// <param name="timeout">Maximum duration to wait for active objects to be returned.</param>
+        /// <param name="cancellationToken">Cancellation token to cancel waiting for active objects to drain.</param>
+        public virtual async Task ShutdownAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            if (timeout < TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+            {
+                throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be non-negative or Timeout.InfiniteTimeSpan.");
+            }
+
+            if (LifecycleState == PoolLifecycleState.Disposed)
+            {
+                return;
+            }
+
+            if (TryEnterDraining())
+            {
+                Logger?.LogInformation("Gracefully shutting down ObjectPool with {Active} active objects and {Available} available objects",
+                    ActiveObjects.Count, PoolingPolicy.Count);
+            }
+
+            await DrainIdleObjectsAsync().ConfigureAwait(false);
+            TryFinalizeDrain();
+
+            if (LifecycleState == PoolLifecycleState.Disposed)
+            {
+                GC.SuppressFinalize(this);
+                return;
+            }
+
+            if (timeout != TimeSpan.Zero)
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                if (timeout != Timeout.InfiniteTimeSpan)
+                {
+                    timeoutCts.CancelAfter(timeout);
+                }
+
+                try
+                {
+                    await _drainCompleted.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                    GC.SuppressFinalize(this);
+                    return;
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    Logger?.LogWarning(
+                        "Graceful shutdown timed out after {Timeout} with {Active} active objects remaining; force-disposing remaining objects",
+                        timeout, ActiveObjects.Count);
+                }
+            }
+
+            await ForceDisposeRemainingActiveObjectsAsync().ConfigureAwait(false);
+            FinalizeDisposal();
+            GC.SuppressFinalize(this);
+        }
+
+        /// <summary>
+        /// Asynchronously disposes the object pool. Idle objects are disposed immediately; any currently
+        /// active objects remain usable until returned, at which point they are disposed and the pool
+        /// transitions to <see cref="PoolLifecycleState.Disposed"/>.
         /// </summary>
         public virtual async ValueTask DisposeAsync()
         {
-            if (Disposed)
+            if (LifecycleState == PoolLifecycleState.Disposed)
+            {
                 return;
-
-            Disposed = true;
-
-            Logger?.LogInformation("Asynchronously disposing ObjectPool with {Active} active objects and {Available} available objects",
-                ActiveObjects.Count, PoolingPolicy.Count);
-
-            // Dispose available objects
-            foreach (var obj in PoolingPolicy.GetAll())
-            {
-                await DisposeObjectAsync(obj).ConfigureAwait(false);
             }
 
-            // Dispose active objects
-            foreach (var obj in ActiveObjects.Keys)
+            if (TryEnterDraining())
             {
-                await DisposeObjectAsync(obj).ConfigureAwait(false);
+                Logger?.LogInformation("Asynchronously disposing ObjectPool with {Active} active objects and {Available} available objects",
+                    ActiveObjects.Count, PoolingPolicy.Count);
             }
 
-            PoolingPolicy.Clear();
-            ActiveObjects.Clear();
-
-            _availabilitySignal.Dispose();
-            ActiveObjectSlots.Dispose();
+            await DrainIdleObjectsAsync().ConfigureAwait(false);
+            TryFinalizeDrain();
             GC.SuppressFinalize(this);
         }
 
@@ -716,29 +1150,19 @@ namespace EsoxSolutions.ObjectPool.Pools
         /// </summary>
         protected virtual void Dispose(bool disposing)
         {
-            if (!Disposed && disposing)
+            if (!disposing || LifecycleState == PoolLifecycleState.Disposed)
             {
-                Disposed = true;
-
-                Logger?.LogInformation("Disposing ObjectPool with {Active} active objects and {Available} available objects", 
-                    ActiveObjects.Count, PoolingPolicy.Count);
-
-                foreach (var obj in PoolingPolicy.GetAll())
-                {
-                    DisposeObject(obj);
-                }
-
-                foreach (var obj in ActiveObjects.Keys)
-                {
-                    DisposeObject(obj);
-                }
-
-                PoolingPolicy.Clear();
-                ActiveObjects.Clear();
-
-                _availabilitySignal.Dispose();
-                ActiveObjectSlots.Dispose();
+                return;
             }
+
+            if (TryEnterDraining())
+            {
+                Logger?.LogInformation("Disposing ObjectPool with {Active} active objects and {Available} available objects",
+                    ActiveObjects.Count, PoolingPolicy.Count);
+            }
+
+            DrainIdleObjectsSync();
+            TryFinalizeDrain();
         }
 
         #endregion

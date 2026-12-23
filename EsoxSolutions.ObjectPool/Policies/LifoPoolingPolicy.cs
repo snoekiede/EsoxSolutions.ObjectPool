@@ -37,6 +37,27 @@ namespace EsoxSolutions.ObjectPool.Policies
         }
 
         /// <inheritdoc/>
+        public bool TryAdd(T item, int maximumCapacity)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            if (maximumCapacity <= 0)
+            {
+                return false;
+            }
+
+            lock (_lock)
+            {
+                if (_items.Count >= maximumCapacity)
+                {
+                    return false;
+                }
+
+                _items.Add(item);
+                return true;
+            }
+        }
+
+        /// <inheritdoc/>
         public bool TryTake(out T? item)
         {
             lock (_lock)

@@ -38,21 +38,47 @@ namespace EsoxSolutions.ObjectPool.Policies
 
             lock (_lock)
             {
-                if (!_assignedTurnOrder.TryGetValue(item, out var turnOrder))
-                {
-                    turnOrder = ++_nextTurnSequence;
-                    _assignedTurnOrder[item] = turnOrder;
-                }
-
-                // Insert keeping _available sorted by TurnOrder ascending so the next due object is at index 0
-                int insertIndex = _available.Count;
-                while (insertIndex > 0 && _available[insertIndex - 1].TurnOrder > turnOrder)
-                {
-                    insertIndex--;
-                }
-
-                _available.Insert(insertIndex, (item, turnOrder));
+                InsertLocked(item);
             }
+        }
+
+        /// <inheritdoc/>
+        public bool TryAdd(T item, int maximumCapacity)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            if (maximumCapacity <= 0)
+            {
+                return false;
+            }
+
+            lock (_lock)
+            {
+                if (_available.Count >= maximumCapacity)
+                {
+                    return false;
+                }
+
+                InsertLocked(item);
+                return true;
+            }
+        }
+
+        private void InsertLocked(T item)
+        {
+            if (!_assignedTurnOrder.TryGetValue(item, out var turnOrder))
+            {
+                turnOrder = ++_nextTurnSequence;
+                _assignedTurnOrder[item] = turnOrder;
+            }
+
+            // Insert keeping _available sorted by TurnOrder ascending so the next due object is at index 0
+            int insertIndex = _available.Count;
+            while (insertIndex > 0 && _available[insertIndex - 1].TurnOrder > turnOrder)
+            {
+                insertIndex--;
+            }
+
+            _available.Insert(insertIndex, (item, turnOrder));
         }
 
         /// <inheritdoc/>

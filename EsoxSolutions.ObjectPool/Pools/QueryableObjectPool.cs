@@ -44,34 +44,59 @@ namespace EsoxSolutions.ObjectPool.Pools
 
             Logger?.LogDebug(PoolConstants.Messages.AttemptingToGetObjectFromPoolUsingQueryAvailableCount, PoolingPolicy.Count);
             
-            if (!this.ActiveObjectSlots.Wait(0))
+            if (!TryAcquireActiveSlot())
             {
+                if (Disposed) throw new ObjectDisposedException(nameof(QueryableObjectPool<>));
                 Logger?.LogWarning(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects);
                 throw new InvalidOperationException(string.Format(PoolConstants.Messages.MaxActiveLimitFormat, 
                     Configuration.MaxActiveObjects));
             }
-            
-            if (!this.PoolingPolicy.TryTake(query, out var foundObject) || foundObject is null)
+
+            var succeeded = false;
+            try
             {
-                this.ActiveObjectSlots.Release();
-                statistics.IncrementPoolEmpty();
-                Logger?.LogWarning(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
-                throw new NoObjectsInPoolException(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
-            }
+                if (!this.PoolingPolicy.TryTake(query, out var foundObject) || foundObject is null)
+                {
+                    if (Disposed) throw new ObjectDisposedException(nameof(QueryableObjectPool<>));
+                    statistics.IncrementPoolEmpty();
+                    Logger?.LogWarning(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
+                    throw new NoObjectsInPoolException(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
+                }
 
-            if (!this.ActiveObjects.TryAdd(foundObject, 0))
+                var leaseId = NextLeaseId();
+                if (!TryRegisterActiveLease(foundObject, leaseId))
+                {
+                    this.PoolingPolicy.Add(foundObject);
+                    throw new InvalidOperationException("The object could not be registered as active.");
+                }
+
+                if (LifecycleState != PoolLifecycleState.Running)
+                {
+                    if (TryRemoveActiveLease(foundObject, leaseId))
+                    {
+                        DisposeObject(foundObject);
+                    }
+
+                    TryFinalizeDrain();
+                    throw new ObjectDisposedException(nameof(QueryableObjectPool<>));
+                }
+
+                OnObjectAcquired(foundObject);
+                UpdateStatisticsOnRetrieve();
+                succeeded = true;
+
+                Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedFromPoolActiveAvailable, 
+                    ActiveObjectCount, PoolingPolicy.Count);
+
+                return CreatePoolModel(foundObject, leaseId);
+            }
+            finally
             {
-                this.PoolingPolicy.Add(foundObject);
-                this.ActiveObjectSlots.Release();
-                throw new InvalidOperationException("The object could not be registered as active.");
+                if (!succeeded)
+                {
+                    ReleaseActiveSlotSafe();
+                }
             }
-
-            UpdateStatisticsOnRetrieve();
-
-            Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedFromPoolActiveAvailable, 
-                ActiveObjects.Count, PoolingPolicy.Count);
-
-            return new PoolModel<T>(foundObject, this);
         }
 
         /// <summary>
@@ -90,32 +115,55 @@ namespace EsoxSolutions.ObjectPool.Pools
                 return false;
             }
             
-            if (!this.ActiveObjectSlots.Wait(0))
+            if (!TryAcquireActiveSlot())
             {
                 Logger?.LogDebug(PoolConstants.Messages.CannotGetObjectActiveObjectsLimitMaxactiveReached, Configuration.MaxActiveObjects);
                 return false;
             }
-            
-            if (!this.PoolingPolicy.TryTake(query, out var foundObject) || foundObject is null)
-            {
-                this.ActiveObjectSlots.Release();
-                Logger?.LogDebug(PoolConstants.Messages.NoMatchingObjectAvailableRaceConditionTakenByAnotherThread);
-                return false;
-            }
-            
-            if (!this.ActiveObjects.TryAdd(foundObject, 0))
-            {
-                this.PoolingPolicy.Add(foundObject);
-                this.ActiveObjectSlots.Release();
-                return false;
-            }
 
-            UpdateStatisticsOnRetrieve();
+            var succeeded = false;
+            try
+            {
+                if (!this.PoolingPolicy.TryTake(query, out var foundObject) || foundObject is null)
+                {
+                    Logger?.LogDebug(PoolConstants.Messages.NoMatchingObjectAvailableRaceConditionTakenByAnotherThread);
+                    return false;
+                }
 
-            poolModel = new PoolModel<T>(foundObject, this);
-            Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedSuccessfullyActiveAvailable, 
-                ActiveObjects.Count, PoolingPolicy.Count);
-            return true;
+                var leaseId = NextLeaseId();
+                if (!TryRegisterActiveLease(foundObject, leaseId))
+                {
+                    this.PoolingPolicy.Add(foundObject);
+                    return false;
+                }
+
+                if (LifecycleState != PoolLifecycleState.Running)
+                {
+                    if (TryRemoveActiveLease(foundObject, leaseId))
+                    {
+                        DisposeObject(foundObject);
+                    }
+
+                    TryFinalizeDrain();
+                    return false;
+                }
+
+                OnObjectAcquired(foundObject);
+                UpdateStatisticsOnRetrieve();
+
+                poolModel = CreatePoolModel(foundObject, leaseId);
+                succeeded = true;
+                Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedSuccessfullyActiveAvailable, 
+                    ActiveObjectCount, PoolingPolicy.Count);
+                return true;
+            }
+            finally
+            {
+                if (!succeeded)
+                {
+                    ReleaseActiveSlotSafe();
+                }
+            }
         }
         
         /// <summary>
@@ -136,6 +184,7 @@ namespace EsoxSolutions.ObjectPool.Pools
 
             cancellationToken.ThrowIfCancellationRequested();
 
+            var observedVersion = CaptureAvailabilityVersion();
             if (TryGetObject(query, out var poolModel))
             {
                 Logger?.LogDebug(PoolConstants.Messages.SuccessfullyRetrievedObjectWithQueryAsynchronously);
@@ -147,12 +196,9 @@ namespace EsoxSolutions.ObjectPool.Pools
 
             while (true)
             {
-                bool signalled;
                 try
                 {
-                    signalled = await _availabilitySignal
-                        .WaitAsync(effectiveTimeout, timeoutCts.Token)
-                        .ConfigureAwait(false);
+                    await WaitForAvailabilityAsync(observedVersion, timeoutCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -165,23 +211,15 @@ namespace EsoxSolutions.ObjectPool.Pools
                     throw new TimeoutException(string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
                 }
 
-                if (!signalled)
-                {
-                    Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingForObjectMatchingQueryFromPoolAfter, effectiveTimeout);
-                    throw new TimeoutException(string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
-                }
-
+                if (Disposed) throw new ObjectDisposedException(nameof(QueryableObjectPool<>));
                 cancellationToken.ThrowIfCancellationRequested();
 
+                observedVersion = CaptureAvailabilityVersion();
                 if (TryGetObject(query, out poolModel))
                 {
                     Logger?.LogDebug(PoolConstants.Messages.SuccessfullyRetrievedObjectWithQueryAsynchronously);
                     return poolModel!;
                 }
-
-                // A non-matching object was returned; put the signal back for the next waiter and yield briefly.
-                _availabilitySignal.Release();
-                await Task.Yield();
             }
         }
 

@@ -99,7 +99,7 @@ namespace EsoxSolutions.ObjectPool.Tests.Async
         }
 
         [Fact]
-        public async Task DisposeAsync_WithActiveObjects_ShouldDisposeAll()
+        public async Task DisposeAsync_WithActiveObjects_ShouldDrainAndDisposeOnReturn()
         {
             // Arrange
             var resource1 = new AsyncDisposableResource();
@@ -107,14 +107,23 @@ namespace EsoxSolutions.ObjectPool.Tests.Async
             var pool = new ObjectPool<AsyncDisposableResource>([resource1, resource2]);
 
             // Get one object (make it active)
-            pool.GetObject();
+            var activeModel = pool.GetObject();
+            var activeResource = activeModel.Unwrap();
+            var idleResource = ReferenceEquals(activeResource, resource1) ? resource2 : resource1;
 
-            // Act
+            // Act - DisposeAsync enters Draining: idle object is disposed, active object stays alive
             await pool.DisposeAsync();
 
-            // Assert - Both available and active objects should be disposed
-            Assert.True(resource1.IsDisposed);
-            Assert.True(resource2.IsDisposed);
+            Assert.Equal(PoolLifecycleState.Draining, pool.LifecycleState);
+            Assert.True(idleResource.IsDisposed);
+            Assert.False(activeResource.IsDisposed);
+
+            // Returning the active object disposes it and transitions the pool to Disposed
+            await activeModel.DisposeAsync();
+
+            Assert.True(activeResource.IsDisposed);
+            Assert.True(activeResource.WasDisposedAsync);
+            Assert.Equal(PoolLifecycleState.Disposed, pool.LifecycleState);
         }
 
         [Fact]

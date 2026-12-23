@@ -41,6 +41,27 @@ namespace EsoxSolutions.ObjectPool.Policies
         }
 
         /// <inheritdoc/>
+        public bool TryAdd(T item, int maximumCapacity)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            if (maximumCapacity <= 0)
+            {
+                return false;
+            }
+
+            lock (_lock)
+            {
+                if (!_lastUsedTimes.ContainsKey(item) && _lastUsedTimes.Count >= maximumCapacity)
+                {
+                    return false;
+                }
+
+                _lastUsedTimes[item] = (DateTimeOffset.UtcNow, ++_sequence);
+                return true;
+            }
+        }
+
+        /// <inheritdoc/>
         public bool TryTake(out T? item)
         {
             return TryTake(_ => true, out item);

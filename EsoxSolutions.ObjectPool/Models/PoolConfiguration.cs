@@ -93,6 +93,60 @@ namespace EsoxSolutions.ObjectPool.Models
 
         internal virtual ValueTask<bool> ValidateAsync<T>(T item) where T : notnull
             => AsyncValidationFunction == null ? ValueTask.FromResult(true) : AsyncValidationFunction(item);
+
+        /// <summary>
+        /// Validates that all configuration values are within valid bounds.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">Thrown when a configuration limit or timeout is invalid.</exception>
+        public virtual void Validate()
+        {
+            if (MaxPoolSize <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(MaxPoolSize), MaxPoolSize, "MaxPoolSize must be greater than zero.");
+            }
+
+            if (MaxActiveObjects <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(MaxActiveObjects), MaxActiveObjects, "MaxActiveObjects must be greater than zero.");
+            }
+
+            if (DefaultTimeout <= TimeSpan.Zero && DefaultTimeout != Timeout.InfiniteTimeSpan)
+            {
+                throw new ArgumentOutOfRangeException(nameof(DefaultTimeout), DefaultTimeout, "DefaultTimeout must be greater than zero or Timeout.InfiniteTimeSpan.");
+            }
+        }
+
+        /// <summary>
+        /// Creates a defensive snapshot copy of this configuration so subsequent external mutations
+        /// cannot alter a running pool's settings or cause them to diverge from initialized primitives.
+        /// </summary>
+        internal virtual PoolConfiguration CreateSnapshot()
+        {
+            var copy = new PoolConfiguration();
+            CopyBasePropertiesTo(copy);
+            return copy;
+        }
+
+        /// <summary>
+        /// Copies base configuration properties to the target snapshot instance.
+        /// </summary>
+        protected void CopyBasePropertiesTo(PoolConfiguration target)
+        {
+            target.MaxPoolSize = MaxPoolSize;
+            target.MaxActiveObjects = MaxActiveObjects;
+            target.DefaultTimeout = DefaultTimeout;
+            target.ValidateOnReturn = ValidateOnReturn;
+            target.ValidationFunction = ValidationFunction;
+            target.EnableDetailedStatistics = EnableDetailedStatistics;
+            target.EvictionConfiguration = EvictionConfiguration?.Clone();
+            target.CircuitBreakerConfiguration = CircuitBreakerConfiguration?.Clone();
+            target.LifecycleHooks = LifecycleHooks;
+            target.ContinueOnLifecycleHookError = ContinueOnLifecycleHookError;
+            target.PoolingPolicyType = PoolingPolicyType;
+            target.PrioritySelector = PrioritySelector;
+            target.AsyncValidationFunction = AsyncValidationFunction;
+            target.UseAsyncDisposal = UseAsyncDisposal;
+        }
     }
 
     /// <summary>
@@ -165,6 +219,23 @@ namespace EsoxSolutions.ObjectPool.Models
                 return _typedAsyncValidationFunction(typedItem);
             }
             return base.ValidateAsync(item);
+        }
+
+        internal override PoolConfiguration CreateSnapshot()
+        {
+            var copy = new PoolConfiguration<T>();
+            CopyBasePropertiesTo(copy);
+            if (_typedValidationFunction != null)
+            {
+                copy.TypedValidationFunction = _typedValidationFunction;
+            }
+
+            if (_typedAsyncValidationFunction != null)
+            {
+                copy.TypedAsyncValidationFunction = _typedAsyncValidationFunction;
+            }
+
+            return copy;
         }
     }
 }

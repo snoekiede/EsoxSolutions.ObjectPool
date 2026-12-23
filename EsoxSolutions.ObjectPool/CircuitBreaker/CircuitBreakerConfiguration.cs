@@ -80,6 +80,21 @@ public class CircuitBreakerConfiguration
     /// Action to execute when circuit enters half-open state
     /// </summary>
     public Action<CircuitBreakerStatistics>? OnCircuitHalfOpen { get; set; }
+
+    internal CircuitBreakerConfiguration Clone() => new()
+    {
+        FailureThreshold = FailureThreshold,
+        FailureWindow = FailureWindow,
+        OpenDuration = OpenDuration,
+        SuccessThreshold = SuccessThreshold,
+        FailurePercentageThreshold = FailurePercentageThreshold,
+        MinimumThroughput = MinimumThroughput,
+        EnableAutomaticRecovery = EnableAutomaticRecovery,
+        IsFailureException = IsFailureException,
+        OnCircuitOpen = OnCircuitOpen,
+        OnCircuitClose = OnCircuitClose,
+        OnCircuitHalfOpen = OnCircuitHalfOpen
+    };
 }
 
 /// <summary>

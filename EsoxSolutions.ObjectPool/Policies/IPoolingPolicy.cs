@@ -13,6 +13,24 @@ namespace EsoxSolutions.ObjectPool.Policies
         void Add(T item);
 
         /// <summary>
+        /// Atomically adds an object to the pool if the current count is strictly less than <paramref name="maximumCapacity"/>.
+        /// </summary>
+        /// <param name="item">The object to add</param>
+        /// <param name="maximumCapacity">The maximum allowed number of pooled objects</param>
+        /// <returns>True if the object was added; false if the pool is already at or above capacity</returns>
+        bool TryAdd(T item, int maximumCapacity)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            if (maximumCapacity <= 0 || Count >= maximumCapacity)
+            {
+                return false;
+            }
+
+            Add(item);
+            return true;
+        }
+
+        /// <summary>
         /// Attempts to retrieve an object from the pool according to the policy
         /// </summary>
         /// <param name="item">The retrieved object, if successful</param>
@@ -34,24 +52,42 @@ namespace EsoxSolutions.ObjectPool.Policies
             bool found = false;
             item = default;
 
-            while (TryTake(out var candidate))
+            try
             {
-                if (!found && candidate is not null && predicate(candidate))
+                while (TryTake(out var candidate))
                 {
-                    item = candidate;
-                    found = true;
-                    break;
-                }
+                    if (candidate is null)
+                    {
+                        continue;
+                    }
 
-                if (candidate is not null)
-                {
+                    bool matched;
+                    try
+                    {
+                        matched = !found && predicate(candidate);
+                    }
+                    catch
+                    {
+                        buffer.Add(candidate);
+                        throw;
+                    }
+
+                    if (matched)
+                    {
+                        item = candidate;
+                        found = true;
+                        break;
+                    }
+
                     buffer.Add(candidate);
                 }
             }
-
-            for (int i = buffer.Count - 1; i >= 0; i--)
+            finally
             {
-                Add(buffer[i]);
+                for (int i = buffer.Count - 1; i >= 0; i--)
+                {
+                    Add(buffer[i]);
+                }
             }
 
             return found;

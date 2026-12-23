@@ -218,8 +218,9 @@ namespace EsoxSolutions.ObjectPool.Pools
             if (Disposed) throw new ObjectDisposedException(nameof(DynamicObjectPool<>));
 
             // Reserve active capacity before checking circuit breaker or consuming/creating an object
-            if (!this.ActiveObjectSlots.Wait(0))
+            if (!TryAcquireActiveSlot())
             {
+                if (Disposed) throw new ObjectDisposedException(nameof(DynamicObjectPool<>));
                 throw new InvalidOperationException(string.Format(PoolConstants.Messages.MaxActiveLimitFormat, 
                     Configuration.MaxActiveObjects));
             }
@@ -235,7 +236,7 @@ namespace EsoxSolutions.ObjectPool.Pools
             }
             catch
             {
-                this.ActiveObjectSlots.Release();
+                ReleaseActiveSlotSafe();
                 throw;
             }
         }
@@ -253,7 +254,7 @@ namespace EsoxSolutions.ObjectPool.Pools
                 return false;
             }
 
-            if (!this.ActiveObjectSlots.Wait(0))
+            if (!TryAcquireActiveSlot())
             {
                 Logger?.LogDebug(PoolConstants.Messages.CannotGetObjectActiveObjectsLimitMaxactiveReached, Configuration.MaxActiveObjects);
                 poolModel = null;
@@ -282,7 +283,7 @@ namespace EsoxSolutions.ObjectPool.Pools
             {
                 if (!succeeded)
                 {
-                    this.ActiveObjectSlots.Release();
+                    ReleaseActiveSlotSafe();
                 }
             }
         }
@@ -313,17 +314,29 @@ namespace EsoxSolutions.ObjectPool.Pools
                 }
 
                 // Found a valid object
-                _evictionManager?.RecordAccess(result);
-                _lifecycleHookManager?.ExecuteOnAcquire(result);
+                OnObjectAcquired(result);
 
-                if (!this.ActiveObjects.TryAdd(result, 0))
+                var leaseId = NextLeaseId();
+                if (!TryRegisterActiveLease(result, leaseId))
                 {
                     this.PoolingPolicy.Add(result);
                     throw new InvalidOperationException("The object could not be registered as active.");
                 }
 
+                if (LifecycleState != PoolLifecycleState.Running)
+                {
+                    if (TryRemoveActiveLease(result, leaseId))
+                    {
+                        _evictionManager?.UntrackObject(result);
+                        DisposeObject(result);
+                    }
+
+                    TryFinalizeDrain();
+                    throw new ObjectDisposedException(nameof(DynamicObjectPool<>));
+                }
+
                 UpdateStatisticsOnRetrieve();
-                return new PoolModel<T>(result, this);
+                return CreatePoolModel(result, leaseId);
             }
 
             // No objects available - check if we have a factory
@@ -351,219 +364,93 @@ namespace EsoxSolutions.ObjectPool.Pools
                 throw new UnableToCreateObjectException(PoolConstants.Messages.CannotCreateObject);
             }
 
-            // Execute create hook
-            _lifecycleHookManager?.ExecuteOnCreate(newObject);
-
-            // Track the new object for eviction
-            _evictionManager?.TrackObject(newObject);
-            _evictionManager?.RecordAccess(newObject);
-
-            // Execute acquire hook
-            _lifecycleHookManager?.ExecuteOnAcquire(newObject);
+            // Execute creation and acquisition hooks
+            OnObjectCreated(newObject);
+            OnObjectAcquired(newObject);
 
             // Add directly to active objects without pushing to available first
-            if (!this.ActiveObjects.TryAdd(newObject, 0))
+            var newLeaseId = NextLeaseId();
+            if (!TryRegisterActiveLease(newObject, newLeaseId))
             {
                 throw new InvalidOperationException("The object could not be registered as active.");
+            }
+
+            if (LifecycleState != PoolLifecycleState.Running)
+            {
+                if (TryRemoveActiveLease(newObject, newLeaseId))
+                {
+                    _evictionManager?.UntrackObject(newObject);
+                    DisposeObject(newObject);
+                }
+
+                TryFinalizeDrain();
+                throw new ObjectDisposedException(nameof(DynamicObjectPool<>));
             }
 
             UpdateStatisticsOnRetrieve();
             
             Logger?.LogDebug("Created new object dynamically. Active: {Active}, Available: {Available}", 
-                ActiveObjects.Count, PoolingPolicy.Count);
+                ActiveObjectCount, PoolingPolicy.Count);
             
-            return new PoolModel<T>(newObject, this);
+            return CreatePoolModel(newObject, newLeaseId);
         }
 
-        /// <summary>
-        /// Returns an object to the pool
-        /// </summary>
-        public override void ReturnObject(PoolModel<T> obj)
+        /// <inheritdoc/>
+        protected override void OnObjectCreated(T item)
         {
-            ArgumentNullException.ThrowIfNull(obj);
-            if (Disposed) throw new ObjectDisposedException(nameof(DynamicObjectPool<>));
+            _lifecycleHookManager?.ExecuteOnCreate(item);
+            _evictionManager?.TrackObject(item);
+        }
 
-            var unwrapped = obj.Unwrap();
-
-            try
+        /// <inheritdoc/>
+        protected override async ValueTask OnObjectCreatedAsync(T item)
+        {
+            if (_lifecycleHookManager != null)
             {
-                // Use TryRemove directly to avoid ContainsKey + TryRemove TOCTOU race.
-                if (!this.ActiveObjects.TryRemove(unwrapped, out _))
-                {
-                    Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
-                    throw new NoObjectsInPoolException(PoolConstants.Messages.ObjectNotInPool);
-                }
-
-                this.ActiveObjectSlots.Release();
-
-                // Execute return hook
-                _lifecycleHookManager?.ExecuteOnReturn(unwrapped);
-
-                // Validate object if configured
-                if (Configuration.HasSyncValidator)
-                {
-                    bool valid;
-                    try { valid = Configuration.ValidateSync(unwrapped); }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        Logger?.LogError(ex, "Validation function threw; discarding object");
-                        valid = false;
-                    }
-
-                    if (!valid)
-                    {
-                        Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
-                        _lifecycleHookManager?.ExecuteOnValidationFailed(unwrapped);
-                        _evictionManager?.UntrackObject(unwrapped);
-                        DisposeObject(unwrapped);
-                        _availabilitySignal.Release();
-                        UpdateStatisticsOnReturn();
-                        return;
-                    }
-                }
-
-                // Check if we're exceeding pool size limit
-                if (this.PoolingPolicy.Count >= Configuration.MaxPoolSize)
-                {
-                    Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
-                    _evictionManager?.UntrackObject(unwrapped);
-                    DisposeObject(unwrapped);
-                    _availabilitySignal.Release();
-                    UpdateStatisticsOnReturn();
-                    return;
-                }
-
-                // Record return for eviction tracking
-                _evictionManager?.RecordReturn(unwrapped);
-
-                this.PoolingPolicy.Add(unwrapped);
-                _availabilitySignal.Release();
-
-                UpdateStatisticsOnReturn();
-
-                Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-                    ActiveObjects.Count, PoolingPolicy.Count);
+                await _lifecycleHookManager.ExecuteOnCreateAsync(item).ConfigureAwait(false);
             }
-            finally
+
+            _evictionManager?.TrackObject(item);
+        }
+
+        /// <inheritdoc/>
+        protected override void OnObjectAcquired(T item)
+        {
+            _evictionManager?.RecordAccess(item);
+            _lifecycleHookManager?.ExecuteOnAcquire(item);
+        }
+
+        /// <inheritdoc/>
+        protected override void OnObjectReturned(T item)
+        {
+            _lifecycleHookManager?.ExecuteOnReturn(item);
+        }
+
+        /// <inheritdoc/>
+        protected override async ValueTask OnObjectReturnedAsync(T item)
+        {
+            if (_lifecycleHookManager != null)
             {
-                obj.MarkReturned();
+                await _lifecycleHookManager.ExecuteOnReturnAsync(item).ConfigureAwait(false);
             }
         }
 
-        /// <summary>
-        /// Asynchronously returns an object to the dynamic pool with async lifecycle hook and async validation support
-        /// </summary>
-        public override async ValueTask ReturnObjectAsync(PoolModel<T> obj)
+        /// <inheritdoc/>
+        protected override void OnObjectValidationFailed(T item)
         {
-            ArgumentNullException.ThrowIfNull(obj);
-            if (Disposed) throw new ObjectDisposedException(nameof(DynamicObjectPool<>));
+            _lifecycleHookManager?.ExecuteOnValidationFailed(item);
+        }
 
-            var unwrapped = obj.Unwrap();
+        /// <inheritdoc/>
+        protected override void OnBeforeRePool(T item)
+        {
+            _evictionManager?.RecordReturn(item);
+        }
 
-            try
-            {
-                if (!this.ActiveObjects.TryRemove(unwrapped, out _))
-                {
-                    Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
-                    throw new NoObjectsInPoolException(PoolConstants.Messages.ObjectNotInPool);
-                }
-
-                this.ActiveObjectSlots.Release();
-
-                if (_lifecycleHookManager != null)
-                {
-                    await _lifecycleHookManager.ExecuteOnReturnAsync(unwrapped).ConfigureAwait(false);
-                }
-
-                // Async validation takes precedence
-                if (Configuration.HasAsyncValidator)
-                {
-                    bool isValid;
-                    try { isValid = await Configuration.ValidateAsync(unwrapped).ConfigureAwait(false); }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        Logger?.LogError(ex, "Async validation function threw; discarding object");
-                        isValid = false;
-                    }
-
-                    if (!isValid)
-                    {
-                        Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
-                        _lifecycleHookManager?.ExecuteOnValidationFailed(unwrapped);
-                        _evictionManager?.UntrackObject(unwrapped);
-                        if (Configuration.UseAsyncDisposal)
-                        {
-                            await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            DisposeObject(unwrapped);
-                        }
-                        _availabilitySignal.Release();
-                        UpdateStatisticsOnReturn();
-                        return;
-                    }
-                }
-                else if (Configuration.HasSyncValidator)
-                {
-                    bool valid;
-                    try { valid = Configuration.ValidateSync(unwrapped); }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        Logger?.LogError(ex, "Validation function threw; discarding object");
-                        valid = false;
-                    }
-
-                    if (!valid)
-                    {
-                        Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
-                        _lifecycleHookManager?.ExecuteOnValidationFailed(unwrapped);
-                        _evictionManager?.UntrackObject(unwrapped);
-                        if (Configuration.UseAsyncDisposal)
-                        {
-                            await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            DisposeObject(unwrapped);
-                        }
-                        _availabilitySignal.Release();
-                        UpdateStatisticsOnReturn();
-                        return;
-                    }
-                }
-
-                if (this.PoolingPolicy.Count >= Configuration.MaxPoolSize)
-                {
-                    Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
-                    _evictionManager?.UntrackObject(unwrapped);
-                    if (Configuration.UseAsyncDisposal)
-                    {
-                        await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        DisposeObject(unwrapped);
-                    }
-                    _availabilitySignal.Release();
-                    UpdateStatisticsOnReturn();
-                    return;
-                }
-
-                _evictionManager?.RecordReturn(unwrapped);
-
-                this.PoolingPolicy.Add(unwrapped);
-                _availabilitySignal.Release();
-
-                UpdateStatisticsOnReturn();
-
-                Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-                    ActiveObjects.Count, PoolingPolicy.Count);
-            }
-            finally
-            {
-                obj.MarkReturned();
-            }
+        /// <inheritdoc/>
+        protected override void OnObjectDiscarded(T item)
+        {
+            _evictionManager?.UntrackObject(item);
         }
 
         /// <inheritdoc/>
@@ -705,13 +592,35 @@ namespace EsoxSolutions.ObjectPool.Pools
                         
                         foreach (var newObj in results.Where(o => o != null))
                         {
-                            if (_lifecycleHookManager != null)
+                            if (LifecycleState != PoolLifecycleState.Running)
                             {
-                                await _lifecycleHookManager.ExecuteOnCreateAsync(newObj!).ConfigureAwait(false);
+                                await DisposeObjectAsync(newObj!).ConfigureAwait(false);
+                                continue;
                             }
-                            PoolingPolicy.Add(newObj!);
-                            _evictionManager?.TrackObject(newObj!);
-                            _availabilitySignal.Release();
+
+                            await OnObjectCreatedAsync(newObj!).ConfigureAwait(false);
+                            if (!PoolingPolicy.TryAdd(newObj!, Configuration.MaxPoolSize))
+                            {
+                                OnObjectDiscarded(newObj!);
+                                if (Configuration.UseAsyncDisposal)
+                                {
+                                    await DisposeObjectAsync(newObj!).ConfigureAwait(false);
+                                }
+                                else
+                                {
+                                    DisposeObject(newObj!);
+                                }
+                                continue;
+                            }
+
+                            if (LifecycleState != PoolLifecycleState.Running)
+                            {
+                                await DrainIdleObjectsAsync().ConfigureAwait(false);
+                                TryFinalizeDrain();
+                                break;
+                            }
+
+                            SignalAvailability();
                             _warmupStatus.ObjectsCreated++;
                         }
 
@@ -772,34 +681,19 @@ namespace EsoxSolutions.ObjectPool.Pools
 
         #endregion
 
-        /// <summary>
-        /// Disposes the pool and releases resources
-        /// </summary>
-        protected override void Dispose(bool disposing)
+        /// <inheritdoc/>
+        protected override void OnBeginDraining()
         {
-            if (disposing && !Disposed)
-            {
-                _evictionCheckTimer?.Dispose();
-                _evictionManager?.Dispose();
-                _circuitBreaker?.Dispose();
-            }
-
-            base.Dispose(disposing);
+            _evictionCheckTimer?.Dispose();
+            base.OnBeginDraining();
         }
 
-        /// <summary>
-        /// Asynchronously disposes the pool, including eviction timer and supporting services.
-        /// </summary>
-        public override async ValueTask DisposeAsync()
+        /// <inheritdoc/>
+        protected override void OnFinalizeDisposed()
         {
-            if (!Disposed)
-            {
-                _evictionCheckTimer?.Dispose();
-                _evictionManager?.Dispose();
-                _circuitBreaker?.Dispose();
-            }
-
-            await base.DisposeAsync().ConfigureAwait(false);
+            _evictionManager?.Dispose();
+            _circuitBreaker?.Dispose();
+            base.OnFinalizeDisposed();
         }
     }
 }

@@ -614,18 +614,33 @@ foreach (var kv in metrics)
 
 | Operation | Complexity | Notes |
 |-----------|-----------|-------|
-| `GetObject()` | O(1) | Constant time pop from concurrent stack |
-| `ReturnObject()` | O(1) | Constant time push to concurrent stack |
-| `GetObject(query)` | O(n) worst case | Optimized with early exit and bulk operations |
-| `TryGetObject()` | O(1) | Non-throwing variant |
+| `GetObject()` | O(1) amortized | LIFO (`List<T>`) and FIFO (ring buffer) policies under a fine-grained policy lock; lock-free `Interlocked` active-count tracking |
+| `ReturnObject()` | O(1) amortized | Atomic lease-ID validation via `ConcurrentDictionary<T, long>` and atomic bounded `IPoolingPolicy<T>.TryAdd` |
+| `GetObject(query)` | O(n) worst case | Predicate scan performed atomically under the policy lock |
+| `TryGetObject()` | O(1) amortized | Non-throwing fast-path acquisition |
 
 ## Thread-Safety
 
-All pool operations are thread-safe using lock-free `ConcurrentStack<T>` and `ConcurrentDictionary<T, byte>`:
-- Tested with 500 concurrent threads
-- Race condition free
-- No blocking locks in hot paths
-- Atomic operations for critical sections
+All pool operations are thread-safe:
+- Active leases are tracked in `ConcurrentDictionary<T, long>` with globally unique lease IDs and an `Interlocked` active counter (`ActiveObjectCount`)
+- Built-in pooling policies (`LifoPoolingPolicy<T>` backed by `List<T>`, `FifoPoolingPolicy<T>` backed by a circular ring buffer, `LeastRecentlyUsedPolicy<T>`, `PriorityPoolingPolicy<T>`, and `RoundRobinPoolingPolicy<T>`) synchronize storage and bounded `TryAdd` atomically
+- Async waiters coordinate via a versioned `AvailabilitySignal` that never accumulates stale signals from historical returns
+- Pool shutdown uses atomic `Running` → `Draining` → `Disposed` transitions so in-flight resources are never invalidated mid-operation
+
+## Benchmarks
+
+A reproducible BenchmarkDotNet suite is included in [`EsoxSolutions.ObjectPool.Benchmarks`](EsoxSolutions.ObjectPool.Benchmarks) comparing `EsoxSolutions.ObjectPool` against `Microsoft.Extensions.ObjectPool` across:
+- Single-threaded throughput and allocated bytes per operation
+- Concurrent throughput with 4, 16, and 64 consumers
+- P95 and P99 acquisition latency
+- Behavior under pool exhaustion
+- Overhead with and without lifecycle hooks
+
+Run the suite in Release mode:
+
+```bash
+dotnet run -c Release --project EsoxSolutions.ObjectPool.Benchmarks
+```
 
 ## Version History
 

@@ -95,5 +95,86 @@ namespace EsoxSolutions.ObjectPool.Tests
             // Assert
             Assert.Equal(0, pool.AvailableObjectCount);
         }
+
+        [Fact]
+        public void MutatingConfigurationAfterConstruction_DoesNotAffectRunningPool()
+        {
+            var config = new PoolConfiguration
+            {
+                MaxPoolSize = 2,
+                MaxActiveObjects = 1,
+                ValidateOnReturn = true,
+                ValidationFunction = obj => (int)obj > 0
+            };
+
+            using var pool = new ObjectPool<int>([1, 2], config);
+
+            // Mutate the caller's configuration instance after pool construction
+            config.MaxActiveObjects = 100;
+            config.MaxPoolSize = 100;
+            config.ValidateOnReturn = false;
+            config.ValidationFunction = null;
+
+            // Reported metrics and actual concurrency limit must still reflect the original snapshot
+            var metrics = pool.ExportMetrics();
+            Assert.Equal(1, metrics[Constants.PoolConstants.Metrics.MaxActive]);
+            Assert.Equal(2, metrics[Constants.PoolConstants.Metrics.MaxSize]);
+
+            using var first = pool.GetObject();
+            Assert.Throws<InvalidOperationException>(() => pool.GetObject());
+            Assert.Equal(100.0, pool.UtilizationPercentage);
+        }
+
+        [Fact]
+        public void TypedConfigurationSnapshot_IsIsolatedFromPostConstructionMutation()
+        {
+            var config = new PoolConfiguration<int>
+            {
+                MaxPoolSize = 2,
+                ValidateOnReturn = true,
+                TypedValidationFunction = x => x > 5
+            };
+
+            using var pool = new ObjectPool<int>([10, 2], config);
+
+            // Mutate after construction
+            config.ValidateOnReturn = false;
+            config.TypedValidationFunction = _ => true;
+
+            var first = pool.GetObject();
+            var second = pool.GetObject();
+            first.Dispose();
+            second.Dispose();
+
+            // Original validator (x > 5) must still have been enforced: only 10 remains pooled
+            Assert.Equal(1, pool.AvailableObjectCount);
+        }
+
+        [Theory]
+        [InlineData(0, 1)]
+        [InlineData(-1, 1)]
+        [InlineData(1, 0)]
+        [InlineData(1, -5)]
+        public void InvalidCapacityConfiguration_ThrowsArgumentOutOfRangeException(int maxPoolSize, int maxActive)
+        {
+            var config = new PoolConfiguration
+            {
+                MaxPoolSize = maxPoolSize,
+                MaxActiveObjects = maxActive
+            };
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ObjectPool<int>([], config));
+        }
+
+        [Fact]
+        public void InvalidDefaultTimeout_ThrowsArgumentOutOfRangeException()
+        {
+            var config = new PoolConfiguration
+            {
+                DefaultTimeout = TimeSpan.Zero
+            };
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ObjectPool<int>([], config));
+        }
     }
 }

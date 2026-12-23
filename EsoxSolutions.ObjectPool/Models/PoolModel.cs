@@ -18,17 +18,36 @@ namespace EsoxSolutions.ObjectPool.Models
         private int _disposed;
 
         /// <summary>
+        /// Gets the unique lease identifier issued by the owning pool, or 0 for externally constructed wrappers.
+        /// </summary>
+        internal long LeaseId { get; }
+
+        /// <summary>
+        /// Gets the pool instance associated with this wrapper.
+        /// </summary>
+        internal IObjectPool<T> Pool => _pool;
+
+        /// <summary>
         /// Constructor for the pool model
         /// </summary>
         /// <param name="value">The value to be wrapped</param>
         /// <param name="pool">The object pool to which this PoolModel belongs</param>
         public PoolModel(T value, IObjectPool<T> pool)
+            : this(value, pool, leaseId: 0)
+        {
+        }
+
+        /// <summary>
+        /// Internal constructor for pool-issued leases carrying a unique lease identifier.
+        /// </summary>
+        internal PoolModel(T value, IObjectPool<T> pool, long leaseId)
         {
             ArgumentNullException.ThrowIfNull(value);
             ArgumentNullException.ThrowIfNull(pool);
             
             this._value = value;
             this._pool = pool;
+            this.LeaseId = leaseId;
         }
 
         /// <summary>

@@ -70,6 +70,18 @@ public class EvictionConfiguration
     /// Whether to dispose evicted objects if they implement IDisposable
     /// </summary>
     public bool DisposeEvictedObjects { get; set; } = true;
+
+    internal EvictionConfiguration Clone() => new()
+    {
+        Policy = Policy,
+        TimeToLive = TimeToLive,
+        IdleTimeout = IdleTimeout,
+        EvictionInterval = EvictionInterval,
+        EnableBackgroundEviction = EnableBackgroundEviction,
+        MaxEvictionsPerRun = MaxEvictionsPerRun,
+        CustomEvictionPredicate = CustomEvictionPredicate,
+        DisposeEvictedObjects = DisposeEvictedObjects
+    };
 }
 
 /// <summary>

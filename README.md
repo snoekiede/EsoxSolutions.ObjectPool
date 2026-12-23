@@ -9,33 +9,33 @@ EsoxSolutions.ObjectPool is a high-performance, thread-safe object pool for .NET
 This release adds .NET 11 (`net11.0`) support, unifies the pooling policy architecture across all pool types, and resolves key concurrency, polymorphism, eviction, circuit-breaker, and dependency injection issues.
 
 ### Thread-Safety & Atomicity
-- **Atomic statistics counters** — `PoolStatistics` properties are now backed by private `long`/`int` fields updated via `Interlocked.Increment`, `Interlocked.Read`, and a CAS loop for peak tracking. Raw `++` mutations are gone entirely.
-- **Volatile `Disposed` flags** — `Disposed` in `ObjectPool<T>`, `QueryableObjectPool<T>`, `DynamicObjectPool<T>`, `CircuitBreaker`, and `EvictionManager` are now `volatile`, guaranteeing cross-thread visibility without a full lock.
+- **Atomic statistics counters** — `PoolStatistics` properties are backed by private `long`/`int` fields updated via `Interlocked.Increment`, `Interlocked.Read`, and a CAS loop for peak tracking, paired with an `Interlocked` `ActiveObjectCount` counter that avoids full-table locks on `ActiveObjects.Count`.
+- **Atomic 3-state pool lifecycle & graceful shutdown** — Replaced the boolean `Disposed` flag with atomic `Interlocked.CompareExchange` transitions across `PoolLifecycleState` (`Running` → `Draining` → `Disposed`) and `ShutdownAsync(TimeSpan timeout, CancellationToken)` with grace-period semantics and in-flight cleanup tracking.
+- **Unique lease ownership validation** — Active leases are tracked in `ConcurrentDictionary<T, long>` with globally unique lease IDs validated atomically before accepting a return; forged, stale, or cross-pool `PoolModel<T>` returns are rejected without invalidating the true owner's lease.
 - **Atomic `PoolModel<T>.Dispose`** — Uses a two-field guard (`_returnGuard` via `Interlocked.CompareExchange`, `_disposed` via `Volatile.Write` after return) so exactly one thread ever calls `ReturnObject`, and `Unwrap()` only raises `ObjectDisposedException` after the return completes.
-- **TOCTOU eliminated** — All `ContainsKey(key)` + `TryRemove(key)` patterns replaced with a direct `TryRemove` call. Objects can no longer disappear between the existence check and the removal.
+- **Atomic bounded insertion** — `IPoolingPolicy<T>.TryAdd(T item, int maximumCapacity)` enforces `MaxPoolSize` atomically under each policy's lock across return and warm-up paths.
 
 ### Async Improvements
-- **Signal-driven `GetObjectAsync`** — Replaced `Task.Delay` busy-wait polling with `SemaphoreSlim.WaitAsync`. Callers are woken immediately when an object is returned rather than on a fixed interval. The semaphore is released on every successful `ReturnObject`/`ReturnObjectAsync`.
-- **`ConfigureAwait(false)` throughout** — All `await` expressions in library code now carry `ConfigureAwait(false)`, eliminating unnecessary sync-context captures and potential deadlocks in ASP.NET Classic or Blazor Server hosts.
-- **Correct cancellation exception type** — `SemaphoreSlim.WaitAsync` emits `TaskCanceledException`; the library now re-throws via `ThrowIfCancellationRequested()` to honour the `OperationCanceledException` contract expected by callers.
+- **Versioned dual-signal `GetObjectAsync`** — Replaced polling and accumulating semaphores with two versioned `AvailabilitySignal` primitives: one for resource availability and one for concurrency slot availability. Historical returns never accumulate stale signals, non-matching returns in `QueryableObjectPool<T>` do not busy-wait, and `DynamicObjectPool<T>` propagates factory and circuit-breaker failures immediately instead of waiting until timeout.
+- **`ConfigureAwait(false)` throughout** — All `await` expressions in library code carry `ConfigureAwait(false)`, eliminating unnecessary sync-context captures and potential deadlocks in ASP.NET Classic or Blazor Server hosts.
+- **Correct cancellation exception type** — Caller cancellations consistently re-throw `OperationCanceledException` via `ThrowIfCancellationRequested()`, while timeout expirations throw `TimeoutException`.
 
-### Bug Fixes
-- **`ActiveObjectSlots` semaphore release on synchronous returns** — `ObjectPool<T>.ReturnObject`, `DynamicObjectPool<T>.ReturnObject`, and failed query lookups in `QueryableObjectPool<T>.GetObject(query)` now release `ActiveObjectSlots`, preventing slot exhaustion when `MaxActiveObjects` is set.
-- **`DynamicObjectPool<T>` polymorphic overrides** — `ReturnObject`, `ReturnObjectAsync`, and `TryGetObject` are now properly overridden so `using var model = pool.GetObject()`, `await using var model = await pool.GetObjectAsync()`, `TryGetObject`, and `GetObjectAsync` all invoke the factory, circuit breaker, eviction checks, and lifecycle hooks.
+### Bug Fixes & Hardening
+- **Shared return pipeline & exception-safe slot reservations** — Consolidated `ReturnObject` and `ReturnObjectAsync` into `ObjectPool<T>` with overridable lifecycle hooks, and guarded all active-slot reservations and predicate scans with `try`/`finally` so throwing predicates never leak slots or drop pooled items.
+- **Leak-free warm-up under cancellation, draining, and processing failures** — `DynamicObjectPool<T>.WarmUpAsync` transfers batch ownership before processing, observes every scheduled factory task, disposes unprocessed/excess objects on failure or draining, and accurately reports `IsWarmedUp`, `IsCancelled`, and `IsPartiallyWarmedUp` in `WarmupStatus`.
+- **Validated configuration snapshots** — `ObjectPool<T>` validates and defensively snapshots `PoolConfiguration` (including nested eviction and circuit-breaker configurations) on construction so post-construction mutations cannot diverge from initialized concurrency limits.
 - **Unified `IPoolingPolicy<T>` backing store & `QueryableObjectPool<T>` hierarchy** — `ObjectPool<T>`, `DynamicObjectPool<T>`, and `QueryableObjectPool<T>` share a unified `IPoolingPolicy<T>` storage layer honoring `Lifo`, `Fifo`, `Priority`, `LeastRecentlyUsed`, and `RoundRobin` policies with atomic predicate queries.
-- **`DynamicObjectPool.ReturnObject` validation bypass** — The `if (!valid)` guard block was accidentally dropped during refactoring, causing invalid objects to be unconditionally returned to the pool. Restored, including the `ExecuteOnValidationFailed` lifecycle hook call and disposal/untracking of discarded objects.
-- **`DynamicObjectPool.DisposeAsync` missing timer disposal** — `DisposeAsync` did not dispose the eviction timer, circuit breaker, or eviction manager. An `override DisposeAsync` now disposes these before calling `base.DisposeAsync()`.
-- **`SemaphoreSlim` leaks** — The availability signal semaphore is now disposed in both the synchronous `Dispose(bool)` and the `DisposeAsync` paths for all pool types.
+- **Atomic disposal hooks** — `DynamicObjectPool<T>` cleans up its eviction timer in `OnBeginDraining()` and its eviction manager / circuit breaker in `OnFinalizeDisposed()`, ensuring cleanup runs once across `Dispose`, `DisposeAsync`, and `ShutdownAsync`.
 
 ### Exception Safety
-- **`OutOfMemoryException` propagation** — Every `catch (Exception ex)` block that previously swallowed all exceptions now carries a `when (ex is not OutOfMemoryException)` filter (19 sites across 9 files). `OutOfMemoryException` now escapes instead of being silently logged, returned as `false`, or wrapped in a custom exception type.
+- **`OutOfMemoryException` propagation** — Every `catch (Exception ex)` block carries a `when (ex is not OutOfMemoryException)` filter so `OutOfMemoryException` always escapes rather than being swallowed or wrapped.
 - **Validation exception containment** — Exceptions thrown by user-supplied `ValidationFunction` and `AsyncValidationFunction` delegates are caught (excluding OOM), the object is discarded, and a warning is logged — preventing active-object leaks when a delegate misbehaves.
 
 ### Performance
-- **LRU policy O(n log n) → O(n)** — `LeastRecentlyUsedPolicy<T>.TryTake` replaced `OrderBy().First()` (LINQ, allocations, O(n log n)) with a single `foreach` pass tracking the minimum timestamp — zero allocations, half the work, all under the existing lock.
+- **Lock-free active count & zero-allocation FIFO** — Active object counts are tracked via `Interlocked`, `FifoPoolingPolicy<T>` uses a circular ring buffer instead of `LinkedList<T>`, and `LeastRecentlyUsedPolicy<T>.TryTake` uses a single zero-allocation `foreach` pass.
 
 ### Quality
-- **252 tests, 252 passing** — Full test suite green across .NET 8, 9, 10, and 11.
+- **300 tests, 300 passing** — Full test suite green across .NET 8, 9, 10, and 11, plus a reproducible BenchmarkDotNet suite in `EsoxSolutions.ObjectPool.Benchmarks`.
 
 ## What's New in Version 4.1.0
 
@@ -624,8 +624,10 @@ foreach (var kv in metrics)
 All pool operations are thread-safe:
 - Active leases are tracked in `ConcurrentDictionary<T, long>` with globally unique lease IDs and an `Interlocked` active counter (`ActiveObjectCount`)
 - Built-in pooling policies (`LifoPoolingPolicy<T>` backed by `List<T>`, `FifoPoolingPolicy<T>` backed by a circular ring buffer, `LeastRecentlyUsedPolicy<T>`, `PriorityPoolingPolicy<T>`, and `RoundRobinPoolingPolicy<T>`) synchronize storage and bounded `TryAdd` atomically
-- Async waiters coordinate via a versioned `AvailabilitySignal` that never accumulates stale signals from historical returns
-- Pool shutdown uses atomic `Running` → `Draining` → `Disposed` transitions so in-flight resources are never invalidated mid-operation
+- Async waiters coordinate via separate versioned `AvailabilitySignal` primitives for resource availability and concurrency-slot availability, never accumulating stale signals from historical returns
+- Pool shutdown uses atomic `Running` → `Draining` → `Disposed` transitions:
+  - `Dispose()` and `DisposeAsync()` drain idle objects immediately while allowing in-flight active leases to finish and dispose cleanly on return.
+  - `ShutdownAsync(TimeSpan timeout, CancellationToken)` applies `timeout` as a **grace period** for waiting on outstanding active leases and in-flight return cleanup after idle objects have been drained. If the grace period expires (or `TimeSpan.Zero` is passed), remaining unreturned active objects are **force-disposed** as an explicit exception to the draining guarantee. Slow asynchronous disposal of idle or force-disposed resources is allowed to run to completion rather than being aborted.
 
 ## Benchmarks
 
@@ -646,11 +648,12 @@ dotnet run -c Release --project EsoxSolutions.ObjectPool.Benchmarks
 
 ### 5.0.0 (Current) - December 2026
 - **.NET 11 Support**: Multi-targeted across `net8.0`, `net9.0`, `net10.0`, and `net11.0`
-- **Unified Pooling Policy Architecture**: `ObjectPool<T>`, `DynamicObjectPool<T>`, and `QueryableObjectPool<T>` now share a unified `IPoolingPolicy<T>` storage layer with atomic predicate queries
-- **`PoolModel<T>` & `ScopedPoolManager<T>` Async Disposal**: Both now implement `IAsyncDisposable`
-- **Generic `PoolConfiguration<T>`**: Strongly-typed validation, priority, and lifecycle delegates avoiding value-type boxing
-- **Concurrency & Polymorphism Fixes**: Fixed `ActiveObjectSlots` semaphore release on synchronous returns, `DynamicObjectPool<T>` method overrides, background eviction at arbitrary pool positions, `ObjectMetadata.IdleTime` tracking, windowed circuit-breaker failure rates, and DI extension wiring
-- **252/252 tests passing** across .NET 8, 9, 10, and 11
+- **Unified Pooling Policy Architecture**: `ObjectPool<T>`, `DynamicObjectPool<T>`, and `QueryableObjectPool<T>` share a unified `IPoolingPolicy<T>` storage layer with atomic `TryAdd(item, maxCapacity)` and exception-safe predicate queries
+- **Versioned Dual-Signal Async Waiting**: Separate versioned `AvailabilitySignal` primitives for resource availability and concurrency-slot availability; fast-fail propagation of factory and circuit-breaker errors in `GetObjectAsync`
+- **3-State Lifecycle & Graceful Shutdown**: Atomic `Running` → `Draining` → `Disposed` transitions, `ShutdownAsync(timeout, cancellationToken)` with grace-period semantics and in-flight cleanup tracking
+- **Lease Ownership & Configuration Snapshots**: Globally unique lease IDs validated atomically on return, validated defensive `PoolConfiguration` snapshots on construction, and consolidated return pipeline in `ObjectPool<T>`
+- **Leak-Free Warm-Up & Benchmarks**: Batch ownership transfer and failure cleanup in `WarmUpAsync`, ring-buffer `FifoPoolingPolicy<T>`, lock-free `ActiveObjectCount`, and a BenchmarkDotNet suite in `EsoxSolutions.ObjectPool.Benchmarks`
+- **300/300 tests passing** across .NET 8, 9, 10, and 11
 
 ### 4.1.0 - January 2025
 - **Pooling Policies**: LIFO, FIFO, Priority, LRU, Round-Robin retrieval strategies

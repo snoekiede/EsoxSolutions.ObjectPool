@@ -256,7 +256,17 @@ namespace EsoxSolutions.ObjectPool.Pools
             /// <summary>
             /// A concurrency slot was available, but no suitable resource could be obtained.
             /// </summary>
-            NoResource = 3
+            NoResource = 3,
+
+            /// <summary>
+            /// Object creation via a derived pool's factory failed.
+            /// </summary>
+            FactoryFailure = 4,
+
+            /// <summary>
+            /// Acquisition was rejected because the circuit breaker is open.
+            /// </summary>
+            CircuitBreakerOpen = 5
         }
 
         /// <summary>
@@ -265,14 +275,16 @@ namespace EsoxSolutions.ObjectPool.Pools
         /// <param name="poolModel">The pool model if successful</param>
         /// <returns>True if an object was retrieved, false otherwise</returns>
         public virtual bool TryGetObject(out PoolModel<T>? poolModel) =>
-            TryAcquireForAsync(out poolModel) == AcquireFailureReason.None;
+            TryAcquireForAsync(out poolModel, out _) == AcquireFailureReason.None;
 
         /// <summary>
         /// Attempts a non-blocking acquisition and reports the specific reason for failure so
-        /// asynchronous callers can wait on the appropriate availability signal.
+        /// asynchronous callers can either propagate failures immediately or wait on the appropriate availability signal.
         /// </summary>
-        protected virtual AcquireFailureReason TryAcquireForAsync(out PoolModel<T>? poolModel)
+        protected virtual AcquireFailureReason TryAcquireForAsync(out PoolModel<T>? poolModel, out Exception? failureException)
         {
+            failureException = null;
+
             if (Disposed)
             {
                 poolModel = null;
@@ -816,17 +828,14 @@ namespace EsoxSolutions.ObjectPool.Pools
             // Capture both versions before the fast-path attempt so a concurrent slot release or return cannot be missed.
             var observedSlotVersion = CaptureSlotAvailabilityVersion();
             var observedResourceVersion = CaptureAvailabilityVersion();
-            var failureReason = TryAcquireForAsync(out var poolModel);
+            var failureReason = TryAcquireForAsync(out var poolModel, out var failureException);
             if (failureReason == AcquireFailureReason.None)
             {
                 Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
                 return poolModel!;
             }
 
-            if (failureReason == AcquireFailureReason.Disposed)
-            {
-                throw new ObjectDisposedException(GetType().Name);
-            }
+            ThrowIfTerminalAcquireFailure(failureReason, failureException);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(effectiveTimeout);
@@ -861,18 +870,33 @@ namespace EsoxSolutions.ObjectPool.Pools
 
                 observedSlotVersion = CaptureSlotAvailabilityVersion();
                 observedResourceVersion = CaptureAvailabilityVersion();
-                failureReason = TryAcquireForAsync(out poolModel);
+                failureReason = TryAcquireForAsync(out poolModel, out failureException);
                 if (failureReason == AcquireFailureReason.None)
                 {
                     Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
                     return poolModel!;
                 }
 
-                if (failureReason == AcquireFailureReason.Disposed)
-                {
-                    throw new ObjectDisposedException(GetType().Name);
-                }
+                ThrowIfTerminalAcquireFailure(failureReason, failureException);
                 // Another thread consumed the slot or resource; wait on the matching availability signal.
+            }
+        }
+
+        private void ThrowIfTerminalAcquireFailure(AcquireFailureReason reason, Exception? failureException)
+        {
+            if (reason == AcquireFailureReason.Disposed)
+            {
+                throw new ObjectDisposedException(GetType().Name);
+            }
+
+            if (reason is AcquireFailureReason.FactoryFailure or AcquireFailureReason.CircuitBreakerOpen)
+            {
+                if (failureException is not null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failureException).Throw();
+                }
+
+                throw new UnableToCreateObjectException(PoolConstants.Messages.CannotCreateObject);
             }
         }
 

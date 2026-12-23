@@ -795,6 +795,66 @@ public class ConcurrencyHardeningTests
         Assert.Equal(PoolLifecycleState.Disposed, pool.LifecycleState);
     }
 
+    [Fact]
+    public async Task DynamicPool_GetObjectAsync_PropagatesFactoryFailureImmediatelyAndRecoversOnRetry()
+    {
+        var attempts = 0;
+        await using var pool = new DynamicObjectPool<TestResource>(() =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                throw new InvalidOperationException("Temporary factory failure");
+            }
+
+            return new TestResource();
+        });
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAsync<Exceptions.UnableToCreateObjectException>(
+            () => pool.GetObjectAsync(TimeSpan.FromSeconds(10)));
+        sw.Stop();
+
+        Assert.IsType<InvalidOperationException>(ex.InnerException);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected fast failure, took {sw.Elapsed}.");
+
+        // Subsequent call succeeds once the factory recovers
+        await using var recovered = await pool.GetObjectAsync(TimeSpan.FromSeconds(5));
+        Assert.NotNull(recovered.Unwrap());
+    }
+
+    [Fact]
+    public void DynamicPool_TryGetObject_RemainsNonThrowingOnFactoryFailure()
+    {
+        using var pool = new DynamicObjectPool<TestResource>(() =>
+            throw new InvalidOperationException("Factory failed"));
+
+        Assert.False(pool.TryGetObject(out var model));
+        Assert.Null(model);
+    }
+
+    [Fact]
+    public async Task DynamicPool_GetObjectAsync_PropagatesCircuitBreakerOpenImmediately()
+    {
+        var config = new PoolConfiguration
+        {
+            CircuitBreakerConfiguration = new EsoxSolutions.ObjectPool.CircuitBreaker.CircuitBreakerConfiguration
+            {
+                FailureThreshold = 1,
+                OpenDuration = TimeSpan.FromSeconds(30)
+            }
+        };
+
+        await using var pool = new DynamicObjectPool<TestResource>(() => new TestResource(), config);
+        pool.TripCircuitBreaker();
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await Assert.ThrowsAsync<EsoxSolutions.ObjectPool.CircuitBreaker.CircuitBreakerOpenException>(
+            () => pool.GetObjectAsync(TimeSpan.FromSeconds(10)));
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected fast failure, took {sw.Elapsed}.");
+    }
+
     private sealed class FinalizeTrackingPool<T>(List<T> initialObjects, Action onFinalize)
         : ObjectPool<T>(initialObjects) where T : notnull
     {

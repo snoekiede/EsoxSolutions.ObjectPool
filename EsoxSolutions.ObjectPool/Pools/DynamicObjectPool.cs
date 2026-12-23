@@ -247,11 +247,13 @@ namespace EsoxSolutions.ObjectPool.Pools
         /// <param name="poolModel">The pool model if successful</param>
         /// <returns>True if an object was retrieved or created, false otherwise</returns>
         public override bool TryGetObject(out PoolModel<T>? poolModel) =>
-            TryAcquireForAsync(out poolModel) == AcquireFailureReason.None;
+            TryAcquireForAsync(out poolModel, out _) == AcquireFailureReason.None;
 
         /// <inheritdoc/>
-        protected override AcquireFailureReason TryAcquireForAsync(out PoolModel<T>? poolModel)
+        protected override AcquireFailureReason TryAcquireForAsync(out PoolModel<T>? poolModel, out Exception? failureException)
         {
+            failureException = null;
+
             if (Disposed)
             {
                 poolModel = null;
@@ -268,27 +270,36 @@ namespace EsoxSolutions.ObjectPool.Pools
             bool succeeded = false;
             try
             {
-                if (_circuitBreaker != null)
-                {
-                    succeeded = _circuitBreaker.TryExecute(GetObjectWithReservedSlot, out poolModel) && poolModel != null;
-                    return succeeded
-                        ? AcquireFailureReason.None
-                        : (Disposed ? AcquireFailureReason.Disposed : AcquireFailureReason.NoResource);
-                }
+                poolModel = _circuitBreaker != null
+                    ? _circuitBreaker.Execute(GetObjectWithReservedSlot)
+                    : GetObjectWithReservedSlot();
 
-                poolModel = GetObjectWithReservedSlot();
                 succeeded = true;
                 return AcquireFailureReason.None;
             }
-            catch (ObjectDisposedException)
+            catch (ObjectDisposedException ex)
             {
                 poolModel = null;
+                failureException = ex;
                 return AcquireFailureReason.Disposed;
+            }
+            catch (CircuitBreakerOpenException ex)
+            {
+                poolModel = null;
+                failureException = ex;
+                return AcquireFailureReason.CircuitBreakerOpen;
+            }
+            catch (UnableToCreateObjectException) when (this._factory == null)
+            {
+                // No factory is configured, so an empty pool genuinely means waiting for a returned resource.
+                poolModel = null;
+                return Disposed ? AcquireFailureReason.Disposed : AcquireFailureReason.NoResource;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 poolModel = null;
-                return Disposed ? AcquireFailureReason.Disposed : AcquireFailureReason.NoResource;
+                failureException = ex;
+                return Disposed ? AcquireFailureReason.Disposed : AcquireFailureReason.FactoryFailure;
             }
             finally
             {
@@ -626,8 +637,10 @@ namespace EsoxSolutions.ObjectPool.Pools
                     // Process in batches to avoid overwhelming the system
                     if (tasks.Count >= batchSize || i == objectsToCreate - 1)
                     {
+                        var batch = tasks.ToArray();
+                        tasks.Clear();
                         await ProcessWarmupBatchAsync(
-                            tasks,
+                            batch,
                             errorsLock,
                             () => wasCancelled = true,
                             () => circuitBreakerOpened = true).ConfigureAwait(false);
@@ -636,34 +649,41 @@ namespace EsoxSolutions.ObjectPool.Pools
             }
             finally
             {
-                // Always observe and process any partially populated batch so no created resources leak.
-                if (tasks.Count > 0)
+                try
                 {
-                    await ProcessWarmupBatchAsync(
-                        tasks,
-                        errorsLock,
-                        () => wasCancelled = true,
-                        () => circuitBreakerOpened = true).ConfigureAwait(false);
+                    // Always observe and process any partially populated batch so no created resources leak.
+                    if (tasks.Count > 0)
+                    {
+                        var remainingBatch = tasks.ToArray();
+                        tasks.Clear();
+                        await ProcessWarmupBatchAsync(
+                            remainingBatch,
+                            errorsLock,
+                            () => wasCancelled = true,
+                            () => circuitBreakerOpened = true).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        wasCancelled = true;
+                    }
+
+                    stopwatch.Stop();
+                    _warmupStatus.WarmupDuration = stopwatch.Elapsed;
+                    _warmupStatus.IsCancelled = wasCancelled;
+
+                    var completedTarget = !wasCancelled
+                        && !circuitBreakerOpened
+                        && LifecycleState == PoolLifecycleState.Running
+                        && _warmupStatus.ObjectsCreated >= objectsToCreate;
+
+                    _warmupStatus.IsWarmedUp = completedTarget;
+                    _warmupStatus.IsPartiallyWarmedUp = !completedTarget && _warmupStatus.ObjectsCreated > 0;
+                    _warmupStatus.CompletedAt = DateTime.UtcNow;
                 }
             }
-
-            if (cancellationToken.IsCancellationRequested)
-            {
-                wasCancelled = true;
-            }
-
-            stopwatch.Stop();
-            _warmupStatus.WarmupDuration = stopwatch.Elapsed;
-            _warmupStatus.IsCancelled = wasCancelled;
-
-            var completedTarget = !wasCancelled
-                && !circuitBreakerOpened
-                && LifecycleState == PoolLifecycleState.Running
-                && _warmupStatus.ObjectsCreated >= objectsToCreate;
-
-            _warmupStatus.IsWarmedUp = completedTarget;
-            _warmupStatus.IsPartiallyWarmedUp = !completedTarget && _warmupStatus.ObjectsCreated > 0;
-            _warmupStatus.CompletedAt = DateTime.UtcNow;
 
             if (wasCancelled)
             {
@@ -683,19 +703,19 @@ namespace EsoxSolutions.ObjectPool.Pools
         }
 
         private async Task ProcessWarmupBatchAsync(
-            List<Task<T?>> tasks,
+            Task<T?>[] batch,
             object errorsLock,
             Action markCancelled,
             Action markCircuitBreakerOpen)
         {
-            if (tasks.Count == 0)
+            if (batch.Length == 0)
             {
                 return;
             }
 
             try
             {
-                await Task.WhenAll(tasks).ConfigureAwait(false);
+                await Task.WhenAll(batch).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -719,7 +739,9 @@ namespace EsoxSolutions.ObjectPool.Pools
                 }
             }
 
-            foreach (var task in tasks)
+            Exception? processingException = null;
+
+            foreach (var task in batch)
             {
                 if (task.IsCanceled)
                 {
@@ -758,24 +780,34 @@ namespace EsoxSolutions.ObjectPool.Pools
                     continue;
                 }
 
-                if (LifecycleState != PoolLifecycleState.Running)
+                // If an earlier item in this batch failed processing or the pool is no longer running,
+                // dispose this created resource so it never leaks.
+                if (processingException is not null || LifecycleState != PoolLifecycleState.Running)
                 {
-                    await DisposeObjectAsync(newObj).ConfigureAwait(false);
+                    await DisposeWarmupObjectAsync(newObj).ConfigureAwait(false);
                     continue;
                 }
 
-                await OnObjectCreatedAsync(newObj).ConfigureAwait(false);
-                if (!PoolingPolicy.TryAdd(newObj, Configuration.MaxPoolSize))
+                var addedToPool = false;
+                try
+                {
+                    await OnObjectCreatedAsync(newObj).ConfigureAwait(false);
+                    addedToPool = PoolingPolicy.TryAdd(newObj, Configuration.MaxPoolSize);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    processingException = ex;
+                    Logger?.LogError(ex, "Error processing created object during pool warm-up");
+                    lock (errorsLock)
+                    {
+                        _warmupStatus.Errors.Add($"Warm-up processing error: {ex.Message}");
+                    }
+                }
+
+                if (!addedToPool)
                 {
                     OnObjectDiscarded(newObj);
-                    if (Configuration.UseAsyncDisposal)
-                    {
-                        await DisposeObjectAsync(newObj).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        DisposeObject(newObj);
-                    }
+                    await DisposeWarmupObjectAsync(newObj).ConfigureAwait(false);
                     continue;
                 }
 
@@ -790,7 +822,21 @@ namespace EsoxSolutions.ObjectPool.Pools
                 _warmupStatus.ObjectsCreated++;
             }
 
-            tasks.Clear();
+            if (processingException is not null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(processingException).Throw();
+            }
+        }
+
+        private ValueTask DisposeWarmupObjectAsync(T obj)
+        {
+            if (Configuration.UseAsyncDisposal)
+            {
+                return DisposeObjectAsync(obj);
+            }
+
+            DisposeObject(obj);
+            return ValueTask.CompletedTask;
         }
 
         /// <summary>

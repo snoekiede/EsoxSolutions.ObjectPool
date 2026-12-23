@@ -420,6 +420,145 @@ public class PoolWarmupTests
         Assert.NotEmpty(created);
         Assert.All(created, r => Assert.True(r.IsDisposed));
     }
+
+    [Fact]
+    public async Task WarmUpAsync_ThrowingPrioritySelector_DoesNotDuplicateResources()
+    {
+        var selectorCalls = 0;
+        var created = new System.Collections.Concurrent.ConcurrentBag<CountedDisposableWarmupResource>();
+
+        var config = new PoolConfiguration<CountedDisposableWarmupResource>
+        {
+            PoolingPolicyType = EsoxSolutions.ObjectPool.Policies.PoolingPolicyType.Priority,
+            TypedPrioritySelector = item =>
+            {
+                var call = Interlocked.Increment(ref selectorCalls);
+                if (call == 6)
+                {
+                    throw new InvalidOperationException("Priority selector failed on 6th item");
+                }
+
+                return call;
+            }
+        };
+
+        await using var pool = new DynamicObjectPool<CountedDisposableWarmupResource>(
+            () =>
+            {
+                var resource = new CountedDisposableWarmupResource();
+                created.Add(resource);
+                return resource;
+            },
+            config);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pool.WarmUpAsync(10));
+
+        // Exactly the 5 items added before the failure should be in the pool, with no duplicates
+        Assert.Equal(5, pool.AvailableObjectCount);
+        var status = pool.GetWarmupStatus();
+        Assert.False(status.IsWarmedUp);
+        Assert.True(status.IsPartiallyWarmedUp);
+        Assert.Equal(5, status.ObjectsCreated);
+
+        var retrieved = new HashSet<CountedDisposableWarmupResource>(ReferenceEqualityComparer.Instance);
+        var models = new List<PoolModel<CountedDisposableWarmupResource>>();
+        var initialCreated = created.Count;
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.True(pool.TryGetObject(out var model));
+            models.Add(model!);
+            Assert.True(retrieved.Add(model!.Unwrap()), "Duplicate resource reference found in pool.");
+        }
+
+        // All 5 retrieved objects came from the pool (no new factory invocations) and pool is now empty
+        Assert.Equal(initialCreated, created.Count);
+        Assert.Equal(0, pool.AvailableObjectCount);
+        Assert.Equal(5, retrieved.Count);
+        foreach (var model in models)
+        {
+            model.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task WarmUpAsync_ProcessingFailure_DisposesUnprocessedResources()
+    {
+        var selectorCalls = 0;
+        var created = new System.Collections.Concurrent.ConcurrentBag<CountedDisposableWarmupResource>();
+
+        var config = new PoolConfiguration<CountedDisposableWarmupResource>
+        {
+            PoolingPolicyType = EsoxSolutions.ObjectPool.Policies.PoolingPolicyType.Priority,
+            TypedPrioritySelector = _ =>
+            {
+                var call = Interlocked.Increment(ref selectorCalls);
+                if (call == 6)
+                {
+                    throw new InvalidOperationException("Priority selector failed on 6th item");
+                }
+
+                return call;
+            }
+        };
+
+        await using var pool = new DynamicObjectPool<CountedDisposableWarmupResource>(
+            () =>
+            {
+                var resource = new CountedDisposableWarmupResource();
+                created.Add(resource);
+                return resource;
+            },
+            config);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pool.WarmUpAsync(10));
+
+        var pooledCount = pool.AvailableObjectCount;
+        var disposedCount = created.Count(r => r.DisposeCount == 1);
+        var undisposedCount = created.Count(r => r.DisposeCount == 0);
+
+        Assert.Equal(5, pooledCount);
+        Assert.Equal(pooledCount, undisposedCount);
+        Assert.Equal(created.Count - pooledCount, disposedCount);
+        Assert.True(disposedCount >= 1, "Failing and unprocessed batch resources must be disposed.");
+    }
+
+    [Fact]
+    public async Task WarmUpAsync_ProcessingFailure_EachResourceDisposedExactlyOnce()
+    {
+        var selectorCalls = 0;
+        var created = new System.Collections.Concurrent.ConcurrentBag<CountedDisposableWarmupResource>();
+
+        var config = new PoolConfiguration<CountedDisposableWarmupResource>
+        {
+            PoolingPolicyType = EsoxSolutions.ObjectPool.Policies.PoolingPolicyType.Priority,
+            TypedPrioritySelector = _ =>
+            {
+                var call = Interlocked.Increment(ref selectorCalls);
+                if (call == 6)
+                {
+                    throw new InvalidOperationException("Priority selector failed on 6th item");
+                }
+
+                return call;
+            }
+        };
+
+        var pool = new DynamicObjectPool<CountedDisposableWarmupResource>(
+            () =>
+            {
+                var resource = new CountedDisposableWarmupResource();
+                created.Add(resource);
+                return resource;
+            },
+            config);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pool.WarmUpAsync(10));
+
+        await pool.DisposeAsync();
+
+        Assert.NotEmpty(created);
+        Assert.All(created, r => Assert.Equal(1, r.DisposeCount));
+    }
 }
 
 public sealed class DisposableWarmupResource : IDisposable
@@ -427,6 +566,13 @@ public sealed class DisposableWarmupResource : IDisposable
     private int _disposed;
     public bool IsDisposed => Volatile.Read(ref _disposed) == 1;
     public void Dispose() => Interlocked.Exchange(ref _disposed, 1);
+}
+
+public sealed class CountedDisposableWarmupResource : IDisposable
+{
+    private int _disposeCount;
+    public int DisposeCount => Volatile.Read(ref _disposeCount);
+    public void Dispose() => Interlocked.Increment(ref _disposeCount);
 }
 
 // Helper class for testing

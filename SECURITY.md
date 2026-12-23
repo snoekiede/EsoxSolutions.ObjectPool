@@ -6,8 +6,10 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 4.0.0   | :white_check_mark: |
-| 3.0.0   | :white_check_mark: |
+| 5.0.0   | :white_check_mark: |
+| 4.5.0   | :white_check_mark: |
+| 4.0.0   | :x:                |
+| 3.0.0   | :x:                |
 | 2.0.3   | :x: |
 | 1.5.x   | :x:                |
 

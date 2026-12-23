@@ -105,20 +105,23 @@ namespace EsoxSolutions.ObjectPool.Pools
         /// <param name="query">The query to be performed</param>
         /// <param name="poolModel">The pool model if successful</param>
         /// <returns>True if a matching object was retrieved, false otherwise</returns>
-        public bool TryGetObject(Func<T, bool> query, out PoolModel<T>? poolModel)
+        public bool TryGetObject(Func<T, bool> query, out PoolModel<T>? poolModel) =>
+            TryAcquireForAsync(query, out poolModel) == AcquireFailureReason.None;
+
+        private AcquireFailureReason TryAcquireForAsync(Func<T, bool> query, out PoolModel<T>? poolModel)
         {
             ArgumentNullException.ThrowIfNull(query);
             poolModel = null;
-            
+
             if (Disposed)
             {
-                return false;
+                return AcquireFailureReason.Disposed;
             }
-            
+
             if (!TryAcquireActiveSlot())
             {
                 Logger?.LogDebug(PoolConstants.Messages.CannotGetObjectActiveObjectsLimitMaxactiveReached, Configuration.MaxActiveObjects);
-                return false;
+                return Disposed ? AcquireFailureReason.Disposed : AcquireFailureReason.NoCapacity;
             }
 
             var succeeded = false;
@@ -127,14 +130,14 @@ namespace EsoxSolutions.ObjectPool.Pools
                 if (!this.PoolingPolicy.TryTake(query, out var foundObject) || foundObject is null)
                 {
                     Logger?.LogDebug(PoolConstants.Messages.NoMatchingObjectAvailableRaceConditionTakenByAnotherThread);
-                    return false;
+                    return Disposed ? AcquireFailureReason.Disposed : AcquireFailureReason.NoResource;
                 }
 
                 var leaseId = NextLeaseId();
                 if (!TryRegisterActiveLease(foundObject, leaseId))
                 {
                     this.PoolingPolicy.Add(foundObject);
-                    return false;
+                    return AcquireFailureReason.NoResource;
                 }
 
                 if (LifecycleState != PoolLifecycleState.Running)
@@ -145,7 +148,7 @@ namespace EsoxSolutions.ObjectPool.Pools
                     }
 
                     TryFinalizeDrain();
-                    return false;
+                    return AcquireFailureReason.Disposed;
                 }
 
                 OnObjectAcquired(foundObject);
@@ -155,7 +158,7 @@ namespace EsoxSolutions.ObjectPool.Pools
                 succeeded = true;
                 Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedSuccessfullyActiveAvailable, 
                     ActiveObjectCount, PoolingPolicy.Count);
-                return true;
+                return AcquireFailureReason.None;
             }
             finally
             {
@@ -184,11 +187,18 @@ namespace EsoxSolutions.ObjectPool.Pools
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            var observedVersion = CaptureAvailabilityVersion();
-            if (TryGetObject(query, out var poolModel))
+            var observedSlotVersion = CaptureSlotAvailabilityVersion();
+            var observedResourceVersion = CaptureAvailabilityVersion();
+            var failureReason = TryAcquireForAsync(query, out var poolModel);
+            if (failureReason == AcquireFailureReason.None)
             {
                 Logger?.LogDebug(PoolConstants.Messages.SuccessfullyRetrievedObjectWithQueryAsynchronously);
                 return poolModel!;
+            }
+
+            if (failureReason == AcquireFailureReason.Disposed)
+            {
+                throw new ObjectDisposedException(nameof(QueryableObjectPool<>));
             }
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -198,7 +208,14 @@ namespace EsoxSolutions.ObjectPool.Pools
             {
                 try
                 {
-                    await WaitForAvailabilityAsync(observedVersion, timeoutCts.Token).ConfigureAwait(false);
+                    if (failureReason == AcquireFailureReason.NoCapacity)
+                    {
+                        await WaitForSlotAvailabilityAsync(observedSlotVersion, timeoutCts.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await WaitForAvailabilityAsync(observedResourceVersion, timeoutCts.Token).ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -214,11 +231,18 @@ namespace EsoxSolutions.ObjectPool.Pools
                 if (Disposed) throw new ObjectDisposedException(nameof(QueryableObjectPool<>));
                 cancellationToken.ThrowIfCancellationRequested();
 
-                observedVersion = CaptureAvailabilityVersion();
-                if (TryGetObject(query, out poolModel))
+                observedSlotVersion = CaptureSlotAvailabilityVersion();
+                observedResourceVersion = CaptureAvailabilityVersion();
+                failureReason = TryAcquireForAsync(query, out poolModel);
+                if (failureReason == AcquireFailureReason.None)
                 {
                     Logger?.LogDebug(PoolConstants.Messages.SuccessfullyRetrievedObjectWithQueryAsynchronously);
                     return poolModel!;
+                }
+
+                if (failureReason == AcquireFailureReason.Disposed)
+                {
+                    throw new ObjectDisposedException(nameof(QueryableObjectPool<>));
                 }
             }
         }

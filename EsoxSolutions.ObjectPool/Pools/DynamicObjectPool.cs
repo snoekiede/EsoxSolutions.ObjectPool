@@ -246,19 +246,23 @@ namespace EsoxSolutions.ObjectPool.Pools
         /// </summary>
         /// <param name="poolModel">The pool model if successful</param>
         /// <returns>True if an object was retrieved or created, false otherwise</returns>
-        public override bool TryGetObject(out PoolModel<T>? poolModel)
+        public override bool TryGetObject(out PoolModel<T>? poolModel) =>
+            TryAcquireForAsync(out poolModel) == AcquireFailureReason.None;
+
+        /// <inheritdoc/>
+        protected override AcquireFailureReason TryAcquireForAsync(out PoolModel<T>? poolModel)
         {
             if (Disposed)
             {
                 poolModel = null;
-                return false;
+                return AcquireFailureReason.Disposed;
             }
 
             if (!TryAcquireActiveSlot())
             {
                 Logger?.LogDebug(PoolConstants.Messages.CannotGetObjectActiveObjectsLimitMaxactiveReached, Configuration.MaxActiveObjects);
                 poolModel = null;
-                return false;
+                return Disposed ? AcquireFailureReason.Disposed : AcquireFailureReason.NoCapacity;
             }
 
             bool succeeded = false;
@@ -267,17 +271,24 @@ namespace EsoxSolutions.ObjectPool.Pools
                 if (_circuitBreaker != null)
                 {
                     succeeded = _circuitBreaker.TryExecute(GetObjectWithReservedSlot, out poolModel) && poolModel != null;
-                    return succeeded;
+                    return succeeded
+                        ? AcquireFailureReason.None
+                        : (Disposed ? AcquireFailureReason.Disposed : AcquireFailureReason.NoResource);
                 }
 
                 poolModel = GetObjectWithReservedSlot();
                 succeeded = true;
-                return true;
+                return AcquireFailureReason.None;
+            }
+            catch (ObjectDisposedException)
+            {
+                poolModel = null;
+                return AcquireFailureReason.Disposed;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 poolModel = null;
-                return false;
+                return Disposed ? AcquireFailureReason.Disposed : AcquireFailureReason.NoResource;
             }
             finally
             {

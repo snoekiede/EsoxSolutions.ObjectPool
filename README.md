@@ -4,7 +4,7 @@
 
 EsoxSolutions.ObjectPool is a high-performance, thread-safe object pool for .NET 8+, .NET 9, .NET 10, and .NET 11. It supports automatic return of objects, async operations, performance metrics, flexible configuration, **first-class dependency injection support**, and **ASP.NET Core Health Checks integration**. Useful for pooling expensive resources like database connections, network clients, or reusable buffers.
 
-## What's New in Version 4.5.0 — .NET 11 Support & Architecture Hardening
+## What's New in Version 5.0.0 — .NET 11 Support & Architecture Hardening
 
 This release adds .NET 11 (`net11.0`) support, unifies the pooling policy architecture across all pool types, and resolves key concurrency, polymorphism, eviction, circuit-breaker, and dependency injection issues.
 
@@ -644,7 +644,7 @@ dotnet run -c Release --project EsoxSolutions.ObjectPool.Benchmarks
 
 ## Version History
 
-### 4.5.0 (Current) - November 2026
+### 5.0.0 (Current) - December 2026
 - **.NET 11 Support**: Multi-targeted across `net8.0`, `net9.0`, `net10.0`, and `net11.0`
 - **Unified Pooling Policy Architecture**: `ObjectPool<T>`, `DynamicObjectPool<T>`, and `QueryableObjectPool<T>` now share a unified `IPoolingPolicy<T>` storage layer with atomic predicate queries
 - **`PoolModel<T>` & `ScopedPoolManager<T>` Async Disposal**: Both now implement `IAsyncDisposable`

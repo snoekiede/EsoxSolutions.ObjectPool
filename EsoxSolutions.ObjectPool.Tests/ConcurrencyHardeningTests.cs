@@ -695,6 +695,116 @@ public class ConcurrencyHardeningTests
         Assert.Equal(PoolLifecycleState.Disposed, pool.LifecycleState);
     }
 
+    [Fact]
+    public async Task QueryablePool_SlowFailingPredicateReleasesSlot_WakesAsyncWaiterBlockedOnCapacity()
+    {
+        using var pool = new QueryableObjectPool<string>(
+            ["Europe"],
+            new PoolConfiguration { MaxActiveObjects = 1 });
+
+        using var predicateStarted = new ManualResetEventSlim(false);
+        using var allowPredicateToFinish = new ManualResetEventSlim(false);
+
+        // Consumer A reserves the only active slot and evaluates a slow non-matching predicate
+        var consumerATask = Task.Run(() =>
+            pool.TryGetObject(item =>
+            {
+                predicateStarted.Set();
+                allowPredicateToFinish.Wait();
+                return item == "US";
+            }, out _));
+
+        Assert.True(predicateStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        // Consumer B requests an available resource while the sole slot is held
+        var consumerBTask = pool.GetObjectAsync(item => item == "Europe", TimeSpan.FromSeconds(5));
+
+        await Task.Delay(25);
+        Assert.False(consumerBTask.IsCompleted);
+
+        // Consumer A finishes with no match and releases the slot; Consumer B must wake promptly
+        allowPredicateToFinish.Set();
+
+        Assert.False(await consumerATask);
+        using var acquired = await consumerBTask;
+        Assert.Equal("Europe", acquired.Unwrap());
+    }
+
+    [Fact]
+    public async Task QueryablePool_SlotReleaseFromFailedPredicate_DoesNotWakeResourceWaiter()
+    {
+        using var pool = new QueryableObjectPool<string>(
+            ["US"],
+            new PoolConfiguration { MaxActiveObjects = 2 });
+
+        var predicateEvaluations = 0;
+        var resourceWaiter = pool.GetObjectAsync(item =>
+        {
+            Interlocked.Increment(ref predicateEvaluations);
+            return item == "Europe";
+        }, TimeSpan.FromMilliseconds(120));
+
+        await Task.Delay(20);
+
+        // Repeatedly reserve and release slots via failing predicates without returning any resource
+        for (var i = 0; i < 10; i++)
+        {
+            Assert.False(pool.TryGetObject(item => item == "Asia", out _));
+        }
+
+        await Assert.ThrowsAsync<TimeoutException>(() => resourceWaiter);
+
+        // Resource waiter must only have evaluated its predicate on the initial attempt, not on slot releases
+        Assert.Equal(1, Volatile.Read(ref predicateEvaluations));
+    }
+
+    [Fact]
+    public async Task ShutdownAsync_DoesNotCompleteBeforeOnFinalizeDisposedFinishes()
+    {
+        var finalizeEntered = new ManualResetEventSlim(false);
+        var allowFinalizeToComplete = new ManualResetEventSlim(false);
+        var finalizeCompleted = false;
+
+        var pool = new FinalizeTrackingPool<TrackingDisposableResource>(
+            [new TrackingDisposableResource()],
+            () =>
+            {
+                finalizeEntered.Set();
+                allowFinalizeToComplete.Wait();
+                Volatile.Write(ref finalizeCompleted, true);
+            });
+
+        var model = pool.GetObject();
+        var shutdownTask = pool.ShutdownAsync(TimeSpan.FromSeconds(5));
+
+        await Task.Delay(20);
+        Assert.False(shutdownTask.IsCompleted);
+
+        // Return the last active object on a background thread so FinalizeDisposal pauses inside OnFinalizeDisposed
+        var returnTask = Task.Run(() => model.Dispose());
+        Assert.True(finalizeEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        // ShutdownAsync must NOT complete while OnFinalizeDisposed is still running
+        await Task.Delay(30);
+        Assert.False(shutdownTask.IsCompleted);
+
+        allowFinalizeToComplete.Set();
+        await Task.WhenAll(returnTask, shutdownTask);
+
+        Assert.True(Volatile.Read(ref finalizeCompleted));
+        Assert.Equal(PoolLifecycleState.Disposed, pool.LifecycleState);
+    }
+
+    private sealed class FinalizeTrackingPool<T>(List<T> initialObjects, Action onFinalize)
+        : ObjectPool<T>(initialObjects) where T : notnull
+    {
+        protected override void OnFinalizeDisposed()
+        {
+            onFinalize();
+            base.OnFinalizeDisposed();
+        }
+    }
+
     private sealed class BlockingAsyncDisposableResource(
         TaskCompletionSource entered,
         TaskCompletionSource release) : IAsyncDisposable

@@ -481,6 +481,7 @@ namespace EsoxSolutions.ObjectPool.Pools
             // ShutdownAsync / DisposeAsync cannot finalize while return hooks or disposal are still running.
             Interlocked.Increment(ref _pendingCleanupCount);
             var leaseReleased = false;
+            var resourceHandled = false;
 
             try
             {
@@ -499,6 +500,7 @@ namespace EsoxSolutions.ObjectPool.Pools
                 // If the pool is draining or disposed, dispose the returned object instead of re-pooling it.
                 if (LifecycleState != PoolLifecycleState.Running)
                 {
+                    resourceHandled = true;
                     OnObjectDiscarded(unwrapped);
                     DisposeObject(unwrapped);
                     UpdateStatisticsOnReturn();
@@ -508,6 +510,7 @@ namespace EsoxSolutions.ObjectPool.Pools
                 if (!ValidateForReturnSync(unwrapped))
                 {
                     Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                    resourceHandled = true;
                     OnObjectValidationFailed(unwrapped);
                     OnObjectDiscarded(unwrapped);
                     DisposeObject(unwrapped);
@@ -522,12 +525,15 @@ namespace EsoxSolutions.ObjectPool.Pools
                 if (!this.PoolingPolicy.TryAdd(unwrapped, Configuration.MaxPoolSize))
                 {
                     Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+                    resourceHandled = true;
                     OnObjectDiscarded(unwrapped);
                     DisposeObject(unwrapped);
                     SignalAvailability();
                     UpdateStatisticsOnReturn();
                     return;
                 }
+
+                resourceHandled = true;
 
                 if (LifecycleState != PoolLifecycleState.Running)
                 {
@@ -541,6 +547,23 @@ namespace EsoxSolutions.ObjectPool.Pools
 
                 Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
                     ActiveObjectCount, PoolingPolicy.Count);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (leaseReleased && !resourceHandled)
+                {
+                    resourceHandled = true;
+                    Logger?.LogError(ex, "Error while returning object to pool; discarding resource");
+                    OnObjectDiscarded(unwrapped);
+                    DisposeObject(unwrapped);
+                    if (LifecycleState == PoolLifecycleState.Running)
+                    {
+                        SignalAvailability();
+                    }
+                    UpdateStatisticsOnReturn();
+                }
+
+                throw;
             }
             finally
             {
@@ -572,6 +595,7 @@ namespace EsoxSolutions.ObjectPool.Pools
             // ShutdownAsync / DisposeAsync cannot finalize while async hooks or disposal are still running.
             Interlocked.Increment(ref _pendingCleanupCount);
             var leaseReleased = false;
+            var resourceHandled = false;
 
             try
             {
@@ -590,6 +614,7 @@ namespace EsoxSolutions.ObjectPool.Pools
                 // If the pool is draining or disposed, dispose the returned object instead of re-pooling it.
                 if (LifecycleState != PoolLifecycleState.Running)
                 {
+                    resourceHandled = true;
                     OnObjectDiscarded(unwrapped);
                     await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
                     UpdateStatisticsOnReturn();
@@ -599,6 +624,7 @@ namespace EsoxSolutions.ObjectPool.Pools
                 if (!await ValidateForReturnAsync(unwrapped).ConfigureAwait(false))
                 {
                     Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                    resourceHandled = true;
                     OnObjectValidationFailed(unwrapped);
                     OnObjectDiscarded(unwrapped);
                     await DisposeDiscardedAsync(unwrapped).ConfigureAwait(false);
@@ -613,12 +639,15 @@ namespace EsoxSolutions.ObjectPool.Pools
                 if (!this.PoolingPolicy.TryAdd(unwrapped, Configuration.MaxPoolSize))
                 {
                     Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+                    resourceHandled = true;
                     OnObjectDiscarded(unwrapped);
                     await DisposeDiscardedAsync(unwrapped).ConfigureAwait(false);
                     SignalAvailability();
                     UpdateStatisticsOnReturn();
                     return;
                 }
+
+                resourceHandled = true;
 
                 if (LifecycleState != PoolLifecycleState.Running)
                 {
@@ -632,6 +661,23 @@ namespace EsoxSolutions.ObjectPool.Pools
 
                 Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
                     ActiveObjectCount, PoolingPolicy.Count);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (leaseReleased && !resourceHandled)
+                {
+                    resourceHandled = true;
+                    Logger?.LogError(ex, "Error while asynchronously returning object to pool; discarding resource");
+                    OnObjectDiscarded(unwrapped);
+                    await DisposeDiscardedAsync(unwrapped).ConfigureAwait(false);
+                    if (LifecycleState == PoolLifecycleState.Running)
+                    {
+                        SignalAvailability();
+                    }
+                    UpdateStatisticsOnReturn();
+                }
+
+                throw;
             }
             finally
             {

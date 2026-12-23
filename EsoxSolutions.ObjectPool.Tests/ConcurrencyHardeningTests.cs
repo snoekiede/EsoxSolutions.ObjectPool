@@ -855,6 +855,93 @@ public class ConcurrencyHardeningTests
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected fast failure, took {sw.Elapsed}.");
     }
 
+    [Fact]
+    public void ReturnObject_ThrowingPrioritySelector_DisposesResourceExactlyOnce()
+    {
+        var shouldThrow = false;
+        var resource = new TrackingDisposableResource();
+        var config = new PoolConfiguration<TrackingDisposableResource>
+        {
+            PoolingPolicyType = EsoxSolutions.ObjectPool.Policies.PoolingPolicyType.Priority,
+            TypedPrioritySelector = _ => shouldThrow
+                ? throw new InvalidOperationException("Priority selector failed on return")
+                : 1
+        };
+
+        using var pool = new ObjectPool<TrackingDisposableResource>([resource], config);
+        var model = pool.GetObject();
+
+        shouldThrow = true;
+        Assert.Throws<InvalidOperationException>(() => model.Dispose());
+
+        Assert.Equal(1, resource.DisposeCount);
+        Assert.Equal(0, pool.AvailableObjectCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+    }
+
+    [Fact]
+    public async Task ReturnObjectAsync_ThrowingPrioritySelector_DisposesResourceExactlyOnce()
+    {
+        var shouldThrow = false;
+        var resource = new TrackingDisposableResource();
+        var config = new PoolConfiguration<TrackingDisposableResource>
+        {
+            PoolingPolicyType = EsoxSolutions.ObjectPool.Policies.PoolingPolicyType.Priority,
+            TypedPrioritySelector = _ => shouldThrow
+                ? throw new InvalidOperationException("Priority selector failed on async return")
+                : 1
+        };
+
+        await using var pool = new ObjectPool<TrackingDisposableResource>([resource], config);
+        var model = pool.GetObject();
+
+        shouldThrow = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await model.DisposeAsync());
+
+        Assert.Equal(1, resource.DisposeCount);
+        Assert.Equal(0, pool.AvailableObjectCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+    }
+
+    [Fact]
+    public void ReturnObject_ThrowingPrioritySelector_PoolRemainsUsable()
+    {
+        var failingResource = new TrackingDisposableResource();
+        var healthyResource = new TrackingDisposableResource();
+        var failOnReturn = false;
+
+        var config = new PoolConfiguration<TrackingDisposableResource>
+        {
+            MaxActiveObjects = 1,
+            PoolingPolicyType = EsoxSolutions.ObjectPool.Policies.PoolingPolicyType.Priority,
+            TypedPrioritySelector = r =>
+            {
+                if (failOnReturn && ReferenceEquals(r, failingResource))
+                {
+                    throw new InvalidOperationException("Priority selector failed");
+                }
+
+                return ReferenceEquals(r, failingResource) ? 10 : 1;
+            }
+        };
+
+        using var pool = new ObjectPool<TrackingDisposableResource>([failingResource, healthyResource], config);
+
+        // Acquire the higher-priority resource, then trigger selector failure on return
+        var model1 = pool.GetObject();
+        Assert.Same(failingResource, model1.Unwrap());
+
+        failOnReturn = true;
+        Assert.Throws<InvalidOperationException>(() => model1.Dispose());
+
+        Assert.Equal(1, failingResource.DisposeCount);
+        Assert.Equal(0, healthyResource.DisposeCount);
+
+        // Concurrency slot was released and the pool remains usable for the remaining healthy resource
+        using var model2 = pool.GetObject();
+        Assert.Same(healthyResource, model2.Unwrap());
+    }
+
     private sealed class FinalizeTrackingPool<T>(List<T> initialObjects, Action onFinalize)
         : ObjectPool<T>(initialObjects) where T : notnull
     {
